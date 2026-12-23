@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createFindToolDefinition } from "../../../src/core/tools/find.ts";
+import { createFindToolDefinition, windowsFullPathPattern } from "../../../src/core/tools/find.ts";
 
 /**
  * Regression test for https://github.com/earendil-works/pi/issues/3302
@@ -68,5 +68,17 @@ describe("issue #3302 find returns no results for path-based glob patterns", () 
 	it("src/**/*.spec.ts matches nested spec file", async () => {
 		const files = await runFind("src/**/*.spec.ts");
 		expect(files).toEqual(["src/foo/bar/example.spec.ts"]);
+	});
+});
+
+describe("fd --full-path separators on Windows", () => {
+	const classes = "**[/\\\\]sub[/\\\\]*.ts";
+
+	it.each(["fd 8.7.1", "fd 10.4.2", "fd 10.5.0"])("%s matches backslashes through a character class", (version) => {
+		expect(windowsFullPathPattern("**/sub/*.ts", version)).toBe(classes);
+	});
+
+	it.each(["fd 10.5.1", "fd 10.5.2", "fd 10.10.0", "fd 11.0.0", "unknown"])("%s keeps slashes", (version) => {
+		expect(windowsFullPathPattern("**/sub/*.ts", version)).toBe("**/sub/*.ts");
 	});
 });

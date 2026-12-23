@@ -1,8 +1,9 @@
 import { createInterface } from "node:readline";
 import type { AgentTool } from "@relay-harness/agent-core";
-import { spawn } from "child_process";
+import { execFile, spawn } from "child_process";
 import path from "path";
 import { type Static, Type } from "typebox";
+import { promisify } from "util";
 import { ensureTool } from "../../utils/tools-manager.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { pathExists, resolveToCwd } from "./path-utils.ts";
@@ -21,6 +22,17 @@ export function relativizeFindResultPath(
 	const relativePath = pathModule.isAbsolute(resultPath) ? pathModule.relative(searchPath, resultPath) : resultPath;
 	const posixPath = relativePath.split(pathModule.sep).join("/");
 	return hadTrailingSeparator && !posixPath.endsWith("/") ? `${posixPath}/` : posixPath;
+}
+
+/**
+ * The pattern to pass to fd with --full-path on Windows. Up to 10.5.0 fd matches a glob against
+ * paths with backslashes, so each slash becomes a class of both separators. From 10.5.1 it matches
+ * against slashes (sharkdp/fd#2067), and that class no longer lets ** cross directories.
+ */
+export function windowsFullPathPattern(pattern: string, fdVersionOutput: string): string {
+	const [, major, minor, patch] = (/(\d+)\.(\d+)\.(\d+)/.exec(fdVersionOutput) ?? []).map(Number);
+	const matchesBackslashes = major < 10 || (major === 10 && (minor < 5 || (minor === 5 && patch < 1)));
+	return matchesBackslashes ? pattern.replaceAll("/", String.raw`[/\\]`) : pattern;
 }
 
 const findSchema = Type.Object({
@@ -207,9 +219,10 @@ export function createFindToolDefinition(
 							if (!pattern.startsWith("/") && !pattern.startsWith("**/") && pattern !== "**") {
 								effectivePattern = `**/${pattern}`;
 							}
-							// fd matches full paths using native separators on Windows.
-							if (process.platform === "win32")
-								effectivePattern = effectivePattern.replaceAll("/", String.raw`[/\\]`);
+							if (process.platform === "win32") {
+								const { stdout } = await promisify(execFile)(fdPath, ["--version"], { signal });
+								effectivePattern = windowsFullPathPattern(effectivePattern, stdout);
+							}
 						}
 						args.push("--", effectivePattern, searchPath);
 

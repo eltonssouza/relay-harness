@@ -13,6 +13,7 @@ use relay_agent::AgentTool;
 use relay_ai::abort::AbortSignal;
 use relay_tools::diff::{diff_lines, display_diff, unified_patch};
 use relay_tools::edit::prepare_edit_arguments;
+use relay_tools::find::windows_full_path_pattern;
 use relay_tools::mime::detect_supported_image_mime_type;
 use relay_tools::truncate::{
     format_size, truncate_head, truncate_line, truncate_middle, truncate_tail, TruncationOptions,
@@ -424,4 +425,24 @@ async fn grep_and_find_answer_as_the_typescript_tools_do() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// fd up to 10.5.0 matches a glob against backslashes on Windows; later versions against slashes.
+#[test]
+fn full_path_globs_follow_the_fd_version_on_windows() {
+    let classes = "**[/\\\\]sub[/\\\\]*.ts";
+    for version in ["fd 8.7.1", "fd 10.4.2", "fd 10.5.0"] {
+        let effective = windows_full_path_pattern("**/sub/*.ts", version);
+        assert_eq!(effective, classes, "{version}");
+    }
+    for version in [
+        "fd 10.5.1",
+        "fd 10.5.2",
+        "fd 10.10.0",
+        "fd 11.0.0",
+        "unknown",
+    ] {
+        let effective = windows_full_path_pattern("**/sub/*.ts", version);
+        assert_eq!(effective, "**/sub/*.ts", "{version}");
+    }
 }

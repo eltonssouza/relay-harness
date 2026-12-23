@@ -2710,6 +2710,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "relay-compaction"
+version = "0.0.0"
+dependencies = [
+ "futures-util",
+ "relay-agent",
+ "relay-ai",
+ "relay-session",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "relay-desktop"
 version = "0.0.0"
 dependencies = [
@@ -2732,6 +2745,17 @@ name = "relay-harness-wasm"
 version = "0.0.0"
 dependencies = [
  "relay-harness-core",
+ "serde_json",
+]
+
+[[package]]
+name = "relay-resources"
+version = "0.0.0"
+dependencies = [
+ "relay-ai",
+ "relay-settings",
+ "relay-tools",
+ "serde",
  "serde_json",
 ]
 
