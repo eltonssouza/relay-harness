@@ -64,4 +64,12 @@ describe("ProjectTrustStore", () => {
 			}
 		}
 	});
+
+	it("requires a trust decision for a folder with only .relay/agents", () => {
+		mkdirSync(join(cwd, ".relay"), { recursive: true });
+		expect(hasTrustRequiringProjectResources(cwd)).toBe(false);
+
+		mkdirSync(join(cwd, ".relay", "agents"));
+		expect(hasTrustRequiringProjectResources(cwd)).toBe(true);
+	});
 });
