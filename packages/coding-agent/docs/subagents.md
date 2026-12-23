@@ -28,8 +28,19 @@ Relay reads definitions from these directories, and an earlier one replaces a de
 |---|---|
 | `name` | Lowercase letters, digits, and dashes. The `subagent_type` the tool takes. |
 | `description` | When to use the agent. |
-| `tools` | `Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, and `Agent`, or Relay's own names (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`, `agent`). Without the field the agent gets `read`, `grep`, `find`, `ls`, `bash`, `edit`, and `write`. A definition that names any other tool is rejected, so an agent never runs without a tool it expects. |
+| `tools` | `Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, and `Agent`, or Relay's own names (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`, `agent`). Without the field the agent gets `read`, `grep`, `find`, `ls`, `bash`, `edit`, and `write`. `WebFetch`, `WebSearch` and `AskUserQuestion` are accepted but not available yet: the agent runs without them and is told so. `Agent(a, b)` limits which agents it can start. A definition that names any other tool is rejected. |
+| `disallowedTools` | Tools to remove from `tools` or from the default set. An unknown name rejects the definition. |
 | `model` | `haiku`, `sonnet`, or `opus` (the `fast`, `balanced`, and `strong` capability tiers), a tier name, a model as `provider/model` or as an ID of the session's provider, or `inherit` (the default) for the session's model. |
+
+For a read-only role, list its tools in `tools`, without `Bash` and `Agent`. Denying `Write` and `Edit` is not enough: `bash` can also write, and a denial does not pass on to the agents a subagent starts. Such a role cannot run tests or a linter either.
+
+`tools`, `disallowedTools` and `omitClaudeMd` must be written exactly like that. One that differs only in case, dashes, underscores or spaces, such as `disallowed-tools`, rejects the definition. Other unknown fields are ignored.
+
+A rejected definition with a valid `name` keeps that name: a definition of the same name in a later file or directory does not run in its place. A file that cannot be read, or whose YAML does not parse, has no name to keep. In the terminal and in RPC mode, a session that opens or reloads with a rejected definition warns. With `-p` and in JSON mode it does not.
+
+Your session reads the definitions each time it calls `agent`. The subagent it starts, and every agent below that one, uses the definitions as they were at that call, so a subagent that changes a definition file does not change the agents it can start.
+
+`/agent`, which gives the current session a role, uses only the body of a definition: `tools` and `disallowedTools` do not apply to it.
 
 In a definition installed from a package, `<PKG>` becomes the package's folder and `<ROOT>` the collection's, as general-agents uses them; other definitions keep them as written. The system prompt ends with the working directory.
 

@@ -10,8 +10,9 @@
  *   ---
  *   You are a Go specialist...
  *
- * Tool names map to Relay's tools. A definition naming a tool Relay does not have is rejected
- * when it loads, with the reason, instead of running without the tool it expects.
+ * Tool names map to Relay's tools. A definition naming an unknown tool is rejected when it loads,
+ * with the reason. A Claude Code tool that Relay does not have yet is accepted: the agent runs
+ * without it and is told so.
  */
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -19,25 +20,35 @@ import { join } from "node:path";
 import { CAPABILITY_TIERS, type CapabilityTier } from "../../core/model-tiers.ts";
 import { parseFrontmatter } from "../../utils/frontmatter.ts";
 
-/** Claude Code tool names and Relay's own, mapped to Relay tools. `agent` delegates further. */
-const TOOL_NAMES: Readonly<Record<string, string>> = {
-	read: "read",
-	grep: "grep",
-	glob: "find",
-	find: "find",
-	ls: "ls",
-	bash: "bash",
-	edit: "edit",
-	write: "write",
-	agent: "agent",
-	task: "agent",
-};
+/** Claude Code tools that Relay does not have yet. */
+const UNAVAILABLE_TOOLS: ReadonlySet<string> = new Set(["WebFetch", "WebSearch", "AskUserQuestion"]);
+
+/**
+ * Claude Code tool names and Relay's own, in lower case, mapped to Relay tools, or to the name of an
+ * unavailable tool. `agent` delegates further.
+ */
+const TOOL_NAMES: ReadonlyMap<string, string> = new Map([
+	["read", "read"],
+	["grep", "grep"],
+	["glob", "find"],
+	["find", "find"],
+	["ls", "ls"],
+	["bash", "bash"],
+	["edit", "edit"],
+	["write", "write"],
+	["agent", "agent"],
+	["task", "agent"],
+	...[...UNAVAILABLE_TOOLS].map((name): [string, string] => [name.toLowerCase(), name]),
+]);
 
 /** Tools of a definition that lists none: Claude Code gives such an agent every tool. */
 export const DEFAULT_SUBAGENT_TOOLS: readonly string[] = ["read", "grep", "find", "ls", "bash", "edit", "write"];
 
 /** Claude Code's model aliases, as capability tiers. */
 const MODEL_TIERS: Readonly<Record<string, CapabilityTier>> = { haiku: "fast", sonnet: "balanced", opus: "strong" };
+
+/** Fields that reject a definition when written another way, such as `disallowed-tools`: ignoring one would lift a limit. */
+const EXACT_FIELDS: readonly string[] = ["tools", "disallowedTools", "omitClaudeMd"];
 
 const AGENT_NAME = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -47,8 +58,14 @@ export type ModelChoice = { kind: "inherit" } | { kind: "tier"; tier: Capability
 export interface AgentDefinition {
 	name: string;
 	description: string;
-	/** Relay tool names. */
+	/** Relay tool names, without the denied and the unavailable ones. */
 	tools: string[];
+	/** Tools the definition names that Relay does not have yet, in Claude Code's spelling. */
+	unavailableTools: string[];
+	/** The only agents this one may start, from `Agent(a, b)`. Without it, every agent. */
+	allowedAgents?: string[];
+	/** Leave out the project's context files, from `omitClaudeMd`. */
+	omitContextFiles: boolean;
 	model: ModelChoice;
 	/** The system prompt, with `<PKG>` and `<ROOT>` still in place. */
 	prompt: string;
@@ -61,6 +78,8 @@ export interface AgentDefinition {
 
 export interface RejectedDefinition {
 	filePath: string;
+	/** Set when the name is valid. A later definition with this name does not load in its place. */
+	name?: string;
 	reason: string;
 }
 
@@ -69,10 +88,16 @@ export interface AgentCatalog {
 	rejected: RejectedDefinition[];
 }
 
-function toolList(value: unknown): string[] | undefined {
-	if (Array.isArray(value)) return value.map(String);
-	if (typeof value === "string") return value.split(",");
-	return undefined;
+/**
+ * The entries of `tools` or `disallowedTools`, split at commas outside parentheses. A YAML list is joined
+ * first, because a flow list splits `Agent(a, b)`. Undefined without a value. The reason for another type, also
+ * of an item: joining would lose a null and can throw for a map.
+ */
+function toolList(field: string, value: unknown): string[] | string | undefined {
+	if (value === undefined || value === null) return undefined;
+	const list = Array.isArray(value) && value.every((item) => typeof item === "string") ? value.join(",") : value;
+	if (typeof list !== "string") return `\`${field}\` must be a list of names or a comma-separated string`;
+	return (list.match(/(?:[^,(]|\([^)]*\)?)+/g) ?? []).map((entry) => entry.trim()).filter((entry) => entry !== "");
 }
 
 function modelChoice(value: unknown): ModelChoice | string {
@@ -95,24 +120,53 @@ export function parseAgentDefinition(
 	if (typeof name !== "string" || !AGENT_NAME.test(name)) {
 		return { filePath, reason: "`name` must be lowercase letters, digits and dashes" };
 	}
-	if (typeof description !== "string" || description.trim() === "") {
-		return { filePath, reason: "`description` is missing" };
+	const reject = (reason: string): RejectedDefinition => ({ filePath, name, reason });
+	if (typeof description !== "string" || description.trim() === "") return reject("`description` is missing");
+	for (const key of Object.keys(frontmatter)) {
+		const plain = key.toLowerCase().replace(/[-_\s]/g, "");
+		const field = EXACT_FIELDS.find((exact) => exact.toLowerCase() === plain);
+		if (field && field !== key) return reject(`\`${key}\` must be written \`${field}\``);
 	}
-	const listed = toolList(frontmatter.tools);
-	const tools: string[] = [];
-	for (const entry of listed ?? []) {
-		const tool = entry.trim();
-		if (tool === "") continue;
-		const mapped = TOOL_NAMES[tool.toLowerCase()];
-		if (!mapped) return { filePath, reason: `tool \`${tool}\` is not available in Relay` };
-		if (!tools.includes(mapped)) tools.push(mapped);
+	const listed = toolList("tools", frontmatter.tools);
+	if (typeof listed === "string") return reject(listed);
+	const denied = toolList("disallowedTools", frontmatter.disallowedTools);
+	if (typeof denied === "string") return reject(denied);
+	const tools = new Set<string>();
+	const allowedAgents = new Set<string>();
+	for (const entry of listed ?? DEFAULT_SUBAGENT_TOOLS) {
+		if (/^(?:agent|task)\(/i.test(entry)) {
+			const names = entry
+				.slice(entry.indexOf("(") + 1, -1)
+				.split(",")
+				.map((agent) => agent.trim());
+			if (!entry.endsWith(")") || !names.every((agent) => AGENT_NAME.test(agent))) {
+				return reject("`Agent(...)` must name agents, as in `Agent(a, b)`");
+			}
+			for (const agent of names) allowedAgents.add(agent);
+			tools.add("agent");
+			continue;
+		}
+		const tool = TOOL_NAMES.get(entry.toLowerCase());
+		if (!tool) return reject(`tool \`${entry}\` is not available in Relay`);
+		tools.add(tool);
 	}
+	for (const entry of denied ?? []) {
+		const tool = TOOL_NAMES.get(entry.toLowerCase());
+		// Ignoring an unknown name, such as a typo, would leave the agent with the tool its author denied.
+		if (!tool) return reject(`\`disallowedTools\`: tool \`${entry}\` is not available in Relay`);
+		tools.delete(tool);
+	}
+	const omitContextFiles = frontmatter.omitClaudeMd ?? false;
+	if (typeof omitContextFiles !== "boolean") return reject("`omitClaudeMd` must be true or false");
 	const model = modelChoice(frontmatter.model);
-	if (typeof model === "string") return { filePath, reason: model };
+	if (typeof model === "string") return reject(model);
 	return {
 		name,
 		description: description.trim(),
-		tools: listed ? tools : [...DEFAULT_SUBAGENT_TOOLS],
+		tools: [...tools].filter((tool) => !UNAVAILABLE_TOOLS.has(tool)),
+		unavailableTools: [...tools].filter((tool) => UNAVAILABLE_TOOLS.has(tool)),
+		...(allowedAgents.size > 0 ? { allowedAgents: [...allowedAgents] } : {}),
+		omitContextFiles,
 		model,
 		prompt: body.trim(),
 		filePath,
@@ -128,9 +182,13 @@ export interface DefinitionSource {
 	collectionRoot?: string;
 }
 
-/** Load the definitions of every source. A name in an earlier source replaces the same name in a later one. */
+/**
+ * Load the definitions of every source. A name in an earlier source replaces the same name in a later one,
+ * also when the earlier definition is rejected: another one must not run in its place unnoticed.
+ */
 export function loadAgentCatalog(sources: readonly DefinitionSource[]): AgentCatalog {
-	const agents = new Map<string, AgentDefinition>();
+	const agents: AgentDefinition[] = [];
+	const names = new Set<string>();
 	const rejected: RejectedDefinition[] = [];
 	for (const source of sources) {
 		if (!existsSync(source.directory)) continue;
@@ -147,10 +205,11 @@ export function loadAgentCatalog(sources: readonly DefinitionSource[]): AgentCat
 				parsed = { filePath, reason: `cannot be read: ${message.split(/:?\n/, 1)[0]}` };
 			}
 			if ("reason" in parsed) rejected.push(parsed);
-			else if (!agents.has(parsed.name)) agents.set(parsed.name, parsed);
+			else if (!names.has(parsed.name)) agents.push(parsed);
+			if (parsed.name) names.add(parsed.name);
 		}
 	}
-	return { agents: [...agents.values()].sort((a, b) => a.name.localeCompare(b.name)), rejected };
+	return { agents: agents.sort((a, b) => a.name.localeCompare(b.name)), rejected };
 }
 
 /**
