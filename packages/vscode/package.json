@@ -1,0 +1,83 @@
+{
+	"name": "relay-vscode",
+	"displayName": "Relay",
+	"description": "Chat with the Relay agent in a VS Code Activity Bar view",
+	"version": "0.5.0",
+	"private": true,
+	"type": "module",
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/eltonssouza/relay-harness.git",
+		"directory": "packages/vscode"
+	},
+	"publisher": "relay-harness",
+	"main": "./dist/extension.cjs",
+	"engines": {
+		"vscode": "^1.150.0"
+	},
+	"extensionKind": ["workspace"],
+	"categories": ["AI", "Chat"],
+	"files": ["dist", "media", "README.md"],
+	"capabilities": {
+		"untrustedWorkspaces": {
+			"supported": false,
+			"description": "Relay runs shell commands and edits files in the workspace."
+		}
+	},
+	"activationEvents": [],
+	"contributes": {
+		"viewsContainers": {
+			"activitybar": [
+				{
+					"id": "relay",
+					"title": "Relay",
+					"icon": "media/relay-activity.svg"
+				}
+			]
+		},
+		"views": {
+			"relay": [
+				{
+					"id": "relay.chat",
+					"name": "Chat",
+					"type": "webview"
+				}
+			]
+		},
+		"commands": [
+			{
+				"command": "relay.restart",
+				"title": "Relay: Restart"
+			},
+			{
+				"command": "relay.showLog",
+				"title": "Relay: Show Log"
+			}
+		],
+		"configuration": {
+			"title": "Relay",
+			"properties": {
+				"relay.executablePath": {
+					"type": "string",
+					"default": "",
+					"scope": "machine",
+					"description": "Absolute path to the relay executable. Leave empty to find `relay` on PATH. Applies to this machine only; a workspace cannot set it."
+				}
+			}
+		}
+	},
+	"scripts": {
+		"build": "node scripts/build.mjs",
+		"test": "vitest --run"
+	},
+	"devDependencies": {
+		"@types/cross-spawn": "6.0.6",
+		"@types/node": "22.19.19",
+		"@types/vscode": "1.150.0",
+		"cross-spawn": "7.0.6",
+		"esbuild": "0.28.2",
+		"playwright-core": "1.64.0-alpha-1790635538000",
+		"vitest": "4.1.11"
+	}
+}

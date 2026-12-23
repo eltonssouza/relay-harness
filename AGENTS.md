@@ -75,6 +75,14 @@
 - Set model, tool and session text with `textContent` only; `test/app.test.ts` fails when model text becomes markup. Keep the Tauri capability limited to the event listener and `rpc_send`.
 - `relay-desktop` is not a default Cargo member: `cargo clippy -p relay-desktop` needs `packages/desktop/dist` (`npm run build` in the package) and, on Linux, the WebKitGTK packages `pr-ci.yml` installs. `npm test` in the package drives the built screen in the system Chrome with Playwright, and `test/bundle.test.ts` checks the installer configuration that the release's `desktop-installers` job builds from. Regenerate icons with `node packages/desktop/scripts/make-icons.mjs`.
 
+## VS Code Extension
+
+- `packages/vscode` is a client of `relay --mode rpc`: the extension host (`src/host`) and the webview (`src/webview`, TypeScript without a framework). Keep agent logic in relay; a feature the view needs and RPC lacks becomes an RPC command first. Contracts are in `docs/design/vscode-extension-implementation.md`.
+- Import `vscode` only in `src/host/view-provider.ts` and `src/host/extension.ts`; the rest of the host is tested without VS Code.
+- Set model, tool and session text with `textContent` only. The webview causes only the RPC commands in `COMMAND_SHAPES` (`src/shared/protocol.ts`), rebuilt field by field by `sanitizeCommand`; its HTML comes from `renderWebviewHtml` with a new nonce. Do not widen the CSP or `localResourceRoots`, or pass webview data to a VS Code command.
+- Run its test files one at a time from the package root with the Vitest command under "Commands"; `test/webview.test.ts` needs the system Chrome.
+- `.vscode/` is git-ignored, so launch configurations are not checked in. The commit scope is `vscode`.
+
 ## Dependency and Install Security
 
 - Treat npm dep and lockfile changes as reviewed code. Direct external deps stay pinned to exact versions.
