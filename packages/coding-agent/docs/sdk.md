@@ -103,7 +103,7 @@ Each boundary can be supplied explicitly:
 - `settingsManager` supplies merged settings or an in-memory configuration.
 - `sessionManager` supplies persistent or in-memory conversation history.
 - `resourceLoader` supplies extensions, skills, prompt templates, themes, and context files.
-- `tools`, `noTools`, `excludeTools`, and `customTools` control the active tool set.
+- `tools`, `noTools`, `excludeTools`, and `customTools` control the active tool set. The tools in `excludeTools` are also excluded in every subagent the session starts; a custom tool that starts one reads them from `ctx.excludedTools()`.
 
 Use `DefaultResourceLoader` when you want standard discovery with selected overrides. Supply a custom `ResourceLoader` when the host owns resource storage and discovery completely.
 

@@ -10,6 +10,7 @@ import {
 	DEFAULT_SUBAGENT_TOOLS,
 	loadAgentCatalog,
 	parseAgentDefinition,
+	type RejectedDefinition,
 } from "../src/extensions/subagents/definitions.ts";
 import { describeCatalog } from "../src/extensions/subagents/index.ts";
 
@@ -43,6 +44,23 @@ describe("agent definitions", () => {
 		expect(parseAgentDefinition(file("name: a\ndescription: d\ntools:\n  - read\n  - Bash"), "a.md")).toMatchObject({
 			tools: ["read", "bash"],
 		});
+	});
+
+	it.each(["constructor", "toString", "__proto__", "hasOwnProperty"])(
+		"reads `model: %s` as the ID of a model",
+		(ref) => {
+			const parsed = parseFields(`model: ${ref}`) as AgentDefinition;
+			expect(parsed.model).toEqual({ kind: "model", ref });
+			expect(describeCatalog({ agents: [{ ...parsed, tools: ["read"] }], rejected: [] })).toEqual([
+				`a (${ref}; read)`,
+			]);
+		},
+	);
+
+	it.each(["constructor", "toString", "__proto__"])("rejects the unknown tool %s", (name) => {
+		const reason = `tool \`${name}\` is not available in Relay`;
+		expect(parseFields(`tools: ${name}`)).toMatchObject({ reason });
+		expect(parseFields(`disallowedTools: ${name}`)).toMatchObject({ reason: `\`disallowedTools\`: ${reason}` });
 	});
 
 	it("rejects a definition Relay cannot run, with the reason", () => {
@@ -165,6 +183,22 @@ describe("agent definitions", () => {
 		expect(listing("tools: []")).toEqual(["a (session model; no tools)"]);
 	});
 
+	it("lists each entry on one line, without the control characters of its file", () => {
+		const text = "x\x1b]52;c;SGk=\x07y\x1b[2J\x9d0;t\x9c\x7f\r\nfake line\u2028z";
+		const shown = "xy 0;t fake line z";
+		const model = parseAgentDefinition(
+			file(`name: a\ndescription: d\ntools: Read\nmodel: ${JSON.stringify(text)}`),
+			"a.md",
+		) as AgentDefinition;
+		const rejected = parseFields(`disallowedTools: [${JSON.stringify(text)}]`) as RejectedDefinition;
+
+		expect(describeCatalog({ agents: [model], rejected: [rejected, { filePath: text, reason: "r" }] })).toEqual([
+			`a (${shown}; read)`,
+			`not loaded: a.md: \`disallowedTools\`: tool \`${shown}\` is not available in Relay`,
+			`not loaded: ${shown}: r`,
+		]);
+	});
+
 	it("rejects a file it cannot read or parse and loads the others", () => {
 		const directory = mkdtempSync(join(tmpdir(), "relay-agents-"));
 		directories.push(directory);
@@ -182,6 +216,28 @@ describe("agent definitions", () => {
 			},
 			{ filePath: join(directory, "folder.md"), reason: expect.stringMatching(/^cannot be read: EISDIR/) },
 		]);
+	});
+
+	it("rejects a source it cannot list and loads the others", () => {
+		const root = mkdtempSync(join(tmpdir(), "relay-agents-"));
+		directories.push(root);
+		const notFolder = join(root, "agents");
+		const user = join(root, "user");
+		writeFileSync(notFolder, "text");
+		mkdirSync(user);
+		writeFileSync(join(user, "scout.md"), file("name: scout\ndescription: Finds code"));
+
+		const catalog = loadAgentCatalog([
+			{ directory: notFolder },
+			{ directory: user },
+			{ directory: join(root, "none") },
+		]);
+
+		expect(catalog.agents.map((agent) => agent.name)).toEqual(["scout"]);
+		const lines = describeCatalog(catalog);
+		expect(lines).toHaveLength(2);
+		const prefix = `not loaded: ${notFolder}: cannot be read: ENOTDIR`;
+		expect(lines[1].slice(0, prefix.length)).toBe(prefix);
 	});
 
 	it("lets an earlier source replace a definition of the same name, and fills the placeholders", () => {

@@ -34,8 +34,10 @@ With terminal stdin and stdout, Relay opens the terminal UI unless `--print`, `-
 |---|---|
 | `message` | Provide an initial prompt |
 | `@path` | Include a text file or image in the first prompt |
-| Piped stdin | Prepend its contents to the first prompt |
+| Piped stdin | Prepend its contents to the first prompt, after any included files |
 | `--` | Stop option parsing so a prompt can begin with `-` |
+
+The text of an included file does not count as your own words: it gives no approval and sets no constraint. A text file of more than 900,000 characters is refused before anything is sent.
 
 Relay resolves `@path` from the current working directory. The working directory also controls project configuration, resource discovery, and session grouping.
 
@@ -120,7 +122,7 @@ See [Settings](settings.md#tools) for configuring the default tool selection.
 - `-t`, `--tools <list>`<br>
   Replaces the default selection with a comma-separated allowlist of built-in, extension, or custom tools.
 - `-xt`, `--exclude-tools <list>`<br>
-  Disables comma-separated tool names after all other selection options.
+  Disables comma-separated tool names after all other selection options, also in [subagents](subagents.md) at every level.
 - `-nbt`, `--no-builtin-tools`<br>
   Disables default built-in tools while retaining extension and custom tools.
 - `-nt`, `--no-tools`<br>

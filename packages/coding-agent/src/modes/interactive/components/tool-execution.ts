@@ -17,6 +17,7 @@ export type { ToolRenderers };
 
 import { formatToolCallWithArgs, getTextOutput as getRenderedTextOutput } from "../../../core/tools/render-utils.ts";
 import { ensurePngTranscoder } from "../../../utils/image-convert.ts";
+import { multiLineText, singleLineText } from "../../../utils/untrusted-text.ts";
 import { theme } from "../theme/theme.ts";
 import { keyHint } from "./keybinding-hints.ts";
 
@@ -342,7 +343,11 @@ export class ToolExecutionComponent extends Container {
 					const spacer = new Spacer(1);
 					this.addChild(spacer);
 					this.imageSpacers.push(spacer);
-					const source = { data: img.data, mimeType: img.mimeType, widthCells: this.imageWidthCells };
+					const source = {
+						data: img.data,
+						mimeType: singleLineText(img.mimeType),
+						widthCells: this.imageWidthCells,
+					};
 					const index = this.imageComponents.length;
 					const previous = previousSources[index];
 					const imageComponent =
@@ -379,10 +384,10 @@ export class ToolExecutionComponent extends Container {
 	}
 
 	private formatToolExecution(): string {
-		let text = theme.fg("toolTitle", theme.bold(this.toolName));
+		let text = theme.fg("toolTitle", theme.bold(singleLineText(this.toolName)));
 		const content = JSON.stringify(this.args, null, 2);
 		if (content) {
-			text += `\n\n${content}`;
+			text += `\n\n${multiLineText(content)}`;
 		}
 		const output = this.getTextOutput();
 		if (output) {

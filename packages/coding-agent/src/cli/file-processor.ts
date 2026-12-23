@@ -10,6 +10,7 @@ import { resolveReadPath } from "../core/tools/path-utils.ts";
 import { processImage } from "../utils/image-process.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../utils/mime.ts";
 import { stripBom } from "../utils/text.ts";
+import { MAX_BLOCK_CHARS, renderTaggedBlock } from "../utils/untrusted-text.ts";
 
 export interface ProcessedFiles {
 	text: string;
@@ -19,6 +20,11 @@ export interface ProcessedFiles {
 export interface ProcessFileOptions {
 	/** Whether to auto-resize images. Default: true */
 	autoResizeImages?: boolean;
+}
+
+/** The block of one image in the message: `note` says what happened to it, and is empty for most. */
+function imageBlock(path: string, note: string): string {
+	return `${renderTaggedBlock({ tag: "file", header: `<file name="${path}">`, body: note, end: "" })}\n`;
 }
 
 /** Process @file arguments into text content and image attachments */
@@ -54,7 +60,7 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 			const processed = await processImage(content, mimeType, { autoResizeImages });
 
 			if (!processed.ok) {
-				text += `<file name="${absolutePath}">${processed.message}</file>\n`;
+				text += imageBlock(absolutePath, processed.message);
 				continue;
 			}
 
@@ -66,16 +72,13 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 			images.push(attachment);
 
 			// Add text reference to image with optional processing hints
-			if (processed.hints.length > 0) {
-				text += `<file name="${absolutePath}">${processed.hints.join("\n")}</file>\n`;
-			} else {
-				text += `<file name="${absolutePath}"></file>\n`;
-			}
+			text += imageBlock(absolutePath, processed.hints.join("\n"));
 		} else {
 			// Handle text file
 			try {
 				const content = stripBom(await readFile(absolutePath, "utf-8"));
-				text += `<file name="${absolutePath}">\n${content}\n</file>\n`;
+				const header = `<file name="${absolutePath}">\n`;
+				text += `${renderTaggedBlock({ tag: "file", header, body: content, maxChars: MAX_BLOCK_CHARS })}\n`;
 			} catch (error: unknown) {
 				const message = error instanceof Error ? error.message : String(error);
 				console.error(chalk.red(`Error: Could not read file ${absolutePath}: ${message}`));

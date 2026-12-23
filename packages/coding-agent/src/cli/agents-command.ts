@@ -9,6 +9,7 @@
 import { GENERAL_AGENTS, hasPython, installCatalog } from "../extensions/subagents/catalogs.ts";
 import { loadAgentCatalog } from "../extensions/subagents/definitions.ts";
 import { definitionSources, describeCatalog } from "../extensions/subagents/index.ts";
+import { singleLineText } from "../utils/untrusted-text.ts";
 
 const USAGE = `Usage:
   relay agents install [--from <path>]   Install general-agents at commit ${GENERAL_AGENTS.commit.slice(0, 12)}
@@ -43,18 +44,20 @@ export async function runAgentsCommand(args: string[], options: AgentsCommandOpt
 		try {
 			log(
 				from
-					? `Installing general-agents from ${from}...`
+					? singleLineText(`Installing general-agents from ${from}...`)
 					: `Fetching general-agents at ${GENERAL_AGENTS.commit}...`,
 			);
 			const result = installCatalog({ agentDir: options.agentDir, from });
-			log(`Installed ${result.catalog.agents.length} agents into ${result.directory}.`);
-			for (const rejected of result.catalog.rejected) log(`not loaded: ${rejected.filePath}: ${rejected.reason}`);
+			log(singleLineText(`Installed ${result.catalog.agents.length} agents into ${result.directory}.`));
+			for (const rejected of result.catalog.rejected) {
+				log(singleLineText(`not loaded: ${rejected.filePath}: ${rejected.reason}`));
+			}
 			if (!hasPython()) {
 				log("Python 3 is not on PATH: the agents work, but their skill and lookup scripts cannot run.");
 			}
 			return 0;
 		} catch (cause) {
-			error(`relay agents install: ${cause instanceof Error ? cause.message : String(cause)}`);
+			error(singleLineText(`relay agents install: ${cause instanceof Error ? cause.message : String(cause)}`));
 			return 1;
 		}
 	}

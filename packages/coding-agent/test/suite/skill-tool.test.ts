@@ -165,15 +165,18 @@ report.pdf`,
 			expect(getMessageText(result)).toBe('Skill "x" can only be started by the user, with /skill:x.');
 		});
 
-		it("refuses a skill whose file became user-only after it was loaded", async () => {
-			const skill = writeSkill("x", "x", "Secret steps");
-			const harness = await setup([skill]);
-			writeSkill("x", "x", "Secret steps", "disable-model-invocation: true\n");
-			const result = await callSkill(harness, { skill: "x" });
-			expect(skill.disableModelInvocation).toBe(false);
-			expect(result.isError).toBe(true);
-			expect(getMessageText(result)).toBe('Skill "x" can only be started by the user, with /skill:x.');
-		});
+		it.each(["true", '"true"', "yes"])(
+			"refuses a skill whose file became user-only (%s) after it was loaded",
+			async (value) => {
+				const skill = writeSkill("x", "x", "Secret steps");
+				const harness = await setup([skill]);
+				writeSkill("x", "x", "Secret steps", `disable-model-invocation: ${value}\n`);
+				const result = await callSkill(harness, { skill: "x" });
+				expect(skill.disableModelInvocation).toBe(false);
+				expect(result.isError).toBe(true);
+				expect(getMessageText(result)).toBe('Skill "x" can only be started by the user, with /skill:x.');
+			},
+		);
 
 		it.each<[string, (path: string) => void]>([
 			["text without frontmatter", (path) => writeFileSync(path, "Secret text\n")],
@@ -288,6 +291,33 @@ report.pdf`,
 				`<skill name="wide" location="${skill.filePath}">\nReferences are relative to ${skill.baseDir}.\n\n\n</skill>\n\n${truncated(skill)}`,
 			);
 		});
+
+		it("loads a skill file of several megabytes, and the engine still works", async () => {
+			const skill = writeSkill("big", "big", "<li>a line\n".repeat(300_000));
+			const harness = await setup([skill]);
+			const result = await callSkill(harness, { skill: "big" });
+
+			expect(result.isError).toBe(false);
+			expect(getMessageText(result)).toContain(truncated(skill));
+			const again = await callSkill(harness, { skill: "big" });
+			expect(again.isError).toBe(false);
+			expect(harness.session.harnessCore.core.engine.pendingAuthorizations()).toEqual([]);
+		});
+	});
+
+	it("reports a file that /skill: cannot read, and sends the typed text", async () => {
+		const skill = writeSkill("x", "x", "X");
+		const harness = await setup([skill]);
+		const errors: unknown[] = [];
+		await harness.session.bindExtensions({ onError: (error) => errors.push(error) });
+		rmSync(skill.filePath);
+		harness.setResponses([fauxAssistantMessage("ok")]);
+		await harness.session.prompt("/skill:x now");
+
+		expect(getUserTexts(harness)).toEqual(["/skill:x now"]);
+		expect(errors).toEqual([
+			{ extensionPath: skill.filePath, event: "skill_expansion", error: expect.stringMatching(/^ENOENT/) },
+		]);
 	});
 
 	describe("harness", () => {

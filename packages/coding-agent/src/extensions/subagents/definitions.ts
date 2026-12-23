@@ -55,7 +55,11 @@ export const DEFAULT_SUBAGENT_TOOLS: readonly string[] = [
 ];
 
 /** Claude Code's model aliases, as capability tiers. */
-const MODEL_TIERS: Readonly<Record<string, CapabilityTier>> = { haiku: "fast", sonnet: "balanced", opus: "strong" };
+const MODEL_TIERS: ReadonlyMap<string, CapabilityTier> = new Map([
+	["haiku", "fast"],
+	["sonnet", "balanced"],
+	["opus", "strong"],
+]);
 
 /** Fields that reject a definition when written another way, such as `disallowed-tools`: ignoring one would lift a limit. */
 const EXACT_FIELDS: readonly string[] = ["tools", "disallowedTools", "omitClaudeMd"];
@@ -113,7 +117,7 @@ function toolList(field: string, value: unknown): string[] | string | undefined 
 function modelChoice(value: unknown): ModelChoice | string {
 	if (value === undefined || value === null || value === "" || value === "inherit") return { kind: "inherit" };
 	if (typeof value !== "string") return "`model` must be a string";
-	const alias = MODEL_TIERS[value.toLowerCase()];
+	const alias = MODEL_TIERS.get(value.toLowerCase());
 	if (alias) return { kind: "tier", tier: alias };
 	if ((CAPABILITY_TIERS as readonly string[]).includes(value)) return { kind: "tier", tier: value as CapabilityTier };
 	return { kind: "model", ref: value };
@@ -190,6 +194,19 @@ export interface DefinitionSource {
 	directory: string;
 	packageRoot?: string;
 	collectionRoot?: string;
+	/** Why nothing loads from here, for a catalog's file that cannot be used: `directory` is then its path. */
+	unreadable?: string;
+}
+
+/** Whether a value read from JSON is an object, not a list or null. */
+export function isJsonObject(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The first line of the error: after it, YAML messages show the source. */
+function readFailure(error: unknown): string {
+	const message = error instanceof Error ? error.message : String(error);
+	return `cannot be read: ${message.split(/:?\n/, 1)[0]}`;
 }
 
 /**
@@ -201,18 +218,28 @@ export function loadAgentCatalog(sources: readonly DefinitionSource[]): AgentCat
 	const names = new Set<string>();
 	const rejected: RejectedDefinition[] = [];
 	for (const source of sources) {
+		if (source.unreadable !== undefined) {
+			rejected.push({ filePath: source.directory, reason: source.unreadable });
+			continue;
+		}
 		if (!existsSync(source.directory)) continue;
-		for (const file of readdirSync(source.directory).sort()) {
+		let files: string[];
+		try {
+			files = readdirSync(source.directory).sort();
+		} catch (error) {
+			// A source that is not a folder, or cannot be listed, must not hide the other agents.
+			rejected.push({ filePath: source.directory, reason: readFailure(error) });
+			continue;
+		}
+		for (const file of files) {
 			if (!file.endsWith(".md")) continue;
 			const filePath = join(source.directory, file);
 			let parsed: AgentDefinition | RejectedDefinition;
 			try {
 				parsed = parseAgentDefinition(readFileSync(filePath, "utf8"), filePath, source);
 			} catch (error) {
-				// A file that cannot be read or parsed must not hide the other agents. After the first line, YAML
-				// messages show the source.
-				const message = error instanceof Error ? error.message : String(error);
-				parsed = { filePath, reason: `cannot be read: ${message.split(/:?\n/, 1)[0]}` };
+				// A file that cannot be read or parsed must not hide the other agents.
+				parsed = { filePath, reason: readFailure(error) };
 			}
 			if ("reason" in parsed) rejected.push(parsed);
 			else if (!names.has(parsed.name)) agents.push(parsed);
