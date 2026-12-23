@@ -174,9 +174,9 @@ export function buildSystemPromptSections(input: BuildSystemPromptOptions): Syst
 - Read and follow an existing guide; never replace it with a generic template. Preserve CLAUDE.md and AGENTS.override.md instructions when creating AGENTS.md.
 - Keep the guide current as development reveals confirmed hurdles, solutions, or conventions useful in future sessions. Record durable project knowledge, not transient task logs. Relay reloads context files before subsequent model calls.`;
 	}
-	const skillFileReadTool = (["read", "bash"] as const).find((tool) => selectedTools.includes(tool));
-	if (skillFileReadTool && skills.length > 0) {
-		const skillsPrompt = formatSkillsForPrompt(skills, skillFileReadTool).trim();
+	const skillLoadTool = (["skill", "read", "bash"] as const).find((tool) => selectedTools.includes(tool));
+	if (skillLoadTool && skills.length > 0) {
+		const skillsPrompt = formatSkillsForPrompt(skills, skillLoadTool).trim();
 		if (skillsPrompt) promptSections.skills = skillsPrompt;
 	}
 	promptSections.cwd = cwd.replace(/\\/g, "/");

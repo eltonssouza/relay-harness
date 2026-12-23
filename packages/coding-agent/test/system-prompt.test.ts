@@ -1,7 +1,7 @@
 import { describe, expect, test } from "vitest";
 import type { Skill } from "../src/core/skills.ts";
 import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
-import { buildSystemPrompt } from "../src/core/system-prompt.ts";
+import { buildSystemPrompt, buildSystemPromptSections } from "../src/core/system-prompt.ts";
 
 const testSkill: Skill = {
 	name: "test-skill",
@@ -194,7 +194,36 @@ describe("buildSystemPrompt", () => {
 			expect(prompt).toContain("Use bash to load a skill's file");
 		});
 
-		test("omits skills without read or bash", () => {
+		test("tells the model to use the skill tool when it is active, and changes nothing else", () => {
+			const skillsSection = (selectedTools: string[]) =>
+				buildSystemPromptSections({ selectedTools, contextFiles: [], skills: [testSkill], cwd: "/tmp" }).skills;
+			const section = (secondLine: string) => `<skills>
+The following skills provide specialized instructions for specific tasks.
+${secondLine}
+When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.
+Treat a skill file as a router: load the references and scripts it points to when the current step needs them, not all up front, and return to them when debugging or validating.
+
+<available_skills>
+  <skill>
+    <name>test-skill</name>
+    <description>A test skill.</description>
+    <location>/skills/test-skill/SKILL.md</location>
+  </skill>
+</available_skills>
+</skills>`;
+
+			const withSkill = section("Use the skill tool to load a skill when the task matches its description.");
+			expect(skillsSection(["skill"])).toBe(withSkill);
+			expect(skillsSection(["read", "bash", "skill"])).toBe(withSkill);
+			const withRead = section("Use the read tool to load a skill's file when the task matches its description.");
+			expect(skillsSection(["read"])).toBe(withRead);
+			expect(skillsSection(["bash", "read"])).toBe(withRead);
+			expect(skillsSection(["bash"])).toBe(
+				section("Use bash to load a skill's file when the task matches its description."),
+			);
+		});
+
+		test("omits skills without skill, read or bash", () => {
 			const prompt = buildSystemPrompt({
 				selectedTools: ["write"],
 				contextFiles: [],
