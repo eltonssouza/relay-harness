@@ -28,8 +28,9 @@ Relay reads definitions from these directories, and an earlier one replaces a de
 |---|---|
 | `name` | Lowercase letters, digits, and dashes. The `subagent_type` the tool takes. |
 | `description` | When to use the agent. |
-| `tools` | `Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, and `Agent`, or Relay's own names (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`, `agent`). Without the field the agent gets `read`, `grep`, `find`, `ls`, `bash`, `edit`, and `write`. `WebFetch`, `WebSearch` and `AskUserQuestion` are accepted but not available yet: the agent runs without them and is told so. `Agent(a, b)` limits which agents it can start. A definition that names any other tool is rejected. |
+| `tools` | `Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, `Skill`, and `Agent`, or Relay's own names (`read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`, `skill`, `agent`). Without the field the agent gets `read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`, and `skill`. `WebFetch`, `WebSearch` and `AskUserQuestion` are accepted but not available yet: the agent runs without them and is told so. `Agent(a, b)` limits which agents it can start. A definition that names any other tool is rejected. |
 | `disallowedTools` | Tools to remove from `tools` or from the default set. An unknown name rejects the definition. |
+| `omitClaudeMd` | `true` leaves out the project's context files, such as `AGENTS.md`. Default: `false`. |
 | `model` | `haiku`, `sonnet`, or `opus` (the `fast`, `balanced`, and `strong` capability tiers), a tier name, a model as `provider/model` or as an ID of the session's provider, or `inherit` (the default) for the session's model. |
 
 For a read-only role, list its tools in `tools`, without `Bash` and `Agent`. Denying `Write` and `Edit` is not enough: `bash` can also write, and a denial does not pass on to the agents a subagent starts. Such a role cannot run tests or a linter either.
@@ -40,9 +41,22 @@ A rejected definition with a valid `name` keeps that name: a definition of the s
 
 Your session reads the definitions each time it calls `agent`. The subagent it starts, and every agent below that one, uses the definitions as they were at that call, so a subagent that changes a definition file does not change the agents it can start.
 
-`/agent`, which gives the current session a role, uses only the body of a definition: `tools` and `disallowedTools` do not apply to it.
+`/agent`, which gives the current session a role, uses only the body of a definition: `tools`, `disallowedTools` and `omitClaudeMd` do not apply to it.
 
-In a definition installed from a package, `<PKG>` becomes the package's folder and `<ROOT>` the collection's, as general-agents uses them; other definitions keep them as written. The system prompt ends with the working directory.
+In a definition installed from a package, `<PKG>` becomes the package's folder and `<ROOT>` the collection's, as general-agents uses them; other definitions keep them as written. The subagent's system prompt is the definition's text, the tools that are not available, the working directory, the project's context files and the skills.
+
+## Project instructions and skills
+
+A subagent gets what your session loaded, at every level of delegation:
+
+- **Context files**, such as `AGENTS.md` and `CLAUDE.md`, unless its definition sets `omitClaudeMd: true`. An agent that leaves them out does not hide them from the agents it starts.
+- **Skills**, when its definition lists `Skill` or has no `tools`. The subagent sees the list of skills and loads one with the `skill` tool (see [Skills](skills.md)). Without a skill that the model can start by itself, it gets neither the tool nor the list.
+
+`--no-context-files` and `--no-skills` therefore apply to subagents too. So do the changes an [extension](extensions.md) makes to `systemPromptOptions.contextFiles` or `.skills` in `before_agent_start`, except in a run that an extension starts with `triggerTurn`, which has no such event. A handler that replaces the whole prompt does not change what subagents get. Project skills load only in trusted projects; context files load in every project (see [Security](security.md)).
+
+The subagent you start, and every agent below it, keeps the context files and the list of skills as they were when it started. A later change to `AGENTS.md` reaches the subagents your session starts after its next request. In a run that an extension starts with `triggerTurn`, it takes one request more.
+
+Both are sent with every request of the subagent, and `subagents.maxTokens` adds up the tokens of all its requests, cached ones included. The longer they are, the fewer steps a subagent can take before the limit stops it. For a role that does not need the project's rules, set `omitClaudeMd: true`; for one that needs no skills, leave `Skill` out of `tools`, or list it in `disallowedTools`.
 
 ## general-agents
 
@@ -75,7 +89,7 @@ A tier resolves to the first model in the `modelTiers` setting that has credenti
 |---|---|---|
 | `subagents.maxDepth` | `3` | Sessions in one delegation chain, yours included: you, an orchestrator, and a specialist. The last level does not get the `agent` tool. |
 | `subagents.maxConcurrency` | `4` | Subagents running at once, at every level together. A subagent does not count while any of its own subagents runs, even if it runs other tools in the same step. A fraction is rounded down, and the minimum is 1. |
-| `subagents.maxTokens` | `400000` | Tokens one subagent may spend before it is stopped. |
+| `subagents.maxTokens` | `800000` | Tokens one subagent may spend before it is stopped. Only its own requests count, not those of the agents it starts: no token limit stops a whole chain while it runs. |
 | `subagents.timeoutMs` | `1200000` | Milliseconds one subagent may run before it is stopped. |
 
 For all four settings, a value that is not a number means the default.

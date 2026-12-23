@@ -274,6 +274,11 @@ function loadSkillsFromDirInternal(
 	return { skills, diagnostics };
 }
 
+/** The name a skill file declares: the one in its frontmatter, or else its folder's. */
+export function declaredSkillName(filePath: string, frontmatter: SkillFrontmatter): string {
+	return (typeof frontmatter.name === "string" && frontmatter.name) || basename(dirname(filePath));
+}
+
 function loadSkillFromFile(
 	filePath: string,
 	source: string,
@@ -307,20 +312,14 @@ function loadSkillFromFile(
 		return { skill: null, diagnostics };
 	}
 
-	const skillDir = dirname(filePath);
-	const parentDirName = basename(skillDir);
-
 	// Validate description
 	const descErrors = validateDescription(description);
 	for (const error of descErrors) {
 		diagnostics.push({ type: "warning", message: error, path: filePath });
 	}
 
-	// Use name from frontmatter, or fall back to parent directory name
-	const frontmatterName = typeof frontmatter.name === "string" ? frontmatter.name : undefined;
-	const name = frontmatterName || parentDirName;
-
 	// Validate name
+	const name = declaredSkillName(filePath, frontmatter);
 	const nameErrors = validateName(name);
 	for (const error of nameErrors) {
 		diagnostics.push({ type: "warning", message: error, path: filePath });
@@ -331,6 +330,7 @@ function loadSkillFromFile(
 		return { skill: null, diagnostics };
 	}
 
+	const skillDir = dirname(filePath);
 	return {
 		skill: {
 			name,
