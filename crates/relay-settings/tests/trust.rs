@@ -83,18 +83,29 @@ fn replace_exact(value: &Value, from: &str, to: &str) -> Value {
     }
 }
 
+/// The fixture tree in a fresh directory, removed on drop.
 struct Tree(PathBuf);
 
 impl Tree {
+    /// The tree goes in the temporary directory or, on Windows, at the root of its drive: there the
+    /// temporary directory is inside the user's profile, and the `.agents/skills` of the profile
+    /// would count as a project resource above the tree.
     fn new(entries: &[Value]) -> Self {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("relay-trust-{}-{nanos}", std::process::id()));
+        let temp = std::env::temp_dir();
+        let parent = if cfg!(windows) {
+            temp.ancestors().last().unwrap()
+        } else {
+            &temp
+        };
+        // Owned before anything is written, so a panic below removes it too.
+        let tree = Tree(parent.join(format!("relay-trust-{}-{nanos}", std::process::id())));
         for entry in entries {
             let path = entry.as_str().unwrap();
-            let full = root.join(path);
+            let full = tree.0.join(path);
             if path.ends_with('/') {
                 fs::create_dir_all(&full).unwrap();
             } else {
@@ -102,7 +113,7 @@ impl Tree {
                 fs::write(&full, "").unwrap();
             }
         }
-        Tree(root)
+        tree
     }
 
     fn root(&self) -> String {
@@ -116,7 +127,11 @@ impl Tree {
 
 impl Drop for Tree {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if let Err(error) = fs::remove_dir_all(&self.0) {
+            eprintln!("{} was not removed: {error}", self.0.display());
+            // Failing during another panic would abort the run.
+            assert!(std::thread::panicking(), "the test tree was left behind");
+        }
     }
 }
 
