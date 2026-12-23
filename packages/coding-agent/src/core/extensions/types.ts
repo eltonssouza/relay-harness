@@ -399,6 +399,8 @@ export interface ExtensionToolContext extends ExtensionContext {
 	 * handlers made: for example the skills and context files the prompt shows.
 	 */
 	getSystemPromptOptions(): BuildSystemPromptOptions;
+	/** Tools the session may not use, from `excludeTools` or `--exclude-tools`, to hand to a delegated agent. */
+	excludedTools(): readonly string[];
 	/** The developer's constraints the session's harness recorded, to hand to a delegated agent. */
 	harnessConstraints(): readonly DeveloperConstraint[];
 	/**
@@ -2203,6 +2205,8 @@ export interface ExtensionContextActions {
 	) => Promise<AgentToolCallOutcome>;
 	/** Backs `ExtensionToolContext.tools`. */
 	getCallableTools?: () => readonly AgentTool[];
+	/** Backs `ExtensionToolContext.excludedTools()`. */
+	getExcludedTools?: () => readonly string[];
 	/** Backs `ExtensionToolContext.harnessConstraints()`. */
 	getHarnessConstraints?: () => readonly DeveloperConstraint[];
 	/** Backs `ExtensionToolContext.recordDelegatedEffects()`. */

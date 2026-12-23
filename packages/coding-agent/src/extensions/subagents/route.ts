@@ -10,36 +10,62 @@ import { join } from "node:path";
 import { callHarnessWasm } from "@relay-harness/agent-core/harness-wasm";
 import { Type } from "typebox";
 import { defineTool } from "../../core/extensions/types.ts";
-import type { DefinitionSource } from "./definitions.ts";
+import { type DefinitionSource, isJsonObject } from "./definitions.ts";
 
 export interface RouterData {
 	/** The package that ships the router data. */
 	packageRoot: string;
 	agents: unknown[];
-	vocabulary: { words: Array<[string, string]>; phrases: Array<[string, string]> };
+	vocabulary: { words: Array<[string, unknown]>; phrases: Array<[string, unknown]> };
 }
 
-/** The router data of the first package that ships it, or undefined. */
-export function findRouterData(sources: readonly DefinitionSource[]): RouterData | undefined {
-	for (const source of sources) {
-		if (!source.packageRoot) continue;
-		const catalog = join(source.packageRoot, "scripts", "catalog.json");
-		const vocabulary = join(source.packageRoot, "scripts", "vocab_pt.json");
-		if (!existsSync(catalog) || !existsSync(vocabulary)) continue;
-		const { agents } = JSON.parse(readFileSync(catalog, "utf8")) as { agents?: unknown[] };
-		const { words = {}, phrases = {} } = JSON.parse(readFileSync(vocabulary, "utf8")) as {
-			words?: Record<string, string>;
-			phrases?: Record<string, string>;
-		};
-		if (!Array.isArray(agents)) continue;
-		// Object.entries keeps the file's order, which decides between overlapping phrases.
-		return {
-			packageRoot: source.packageRoot,
-			agents,
-			vocabulary: { words: Object.entries(words), phrases: Object.entries(phrases) },
-		};
+/** The agents of `catalog.json`; throws when the router could not use them. */
+function readAgents(file: string): unknown[] {
+	const catalog: unknown = JSON.parse(readFileSync(file, "utf8"));
+	const agents = isJsonObject(catalog) ? catalog.agents : undefined;
+	const usable = (agent: unknown) =>
+		isJsonObject(agent) && ["name", "description", "domain"].every((field) => typeof agent[field] === "string");
+	if (!Array.isArray(agents) || !agents.every(usable)) {
+		throw new Error("`agents` must be a list of objects with `name`, `description` and `domain`");
 	}
-	return undefined;
+	return agents;
+}
+
+/** The alias tables of `vocab_pt.json`; throws when one is not an object. */
+function readVocabulary(file: string): RouterData["vocabulary"] {
+	const vocabulary: unknown = JSON.parse(readFileSync(file, "utf8"));
+	const { words = {}, phrases = {} } = isJsonObject(vocabulary) ? vocabulary : { words: null };
+	if (!isJsonObject(words) || !isJsonObject(phrases)) throw new Error("`words` and `phrases` must be objects");
+	// Object.entries keeps the file's order, which decides between overlapping phrases. The router skips an
+	// alias that is not text.
+	return { words: Object.entries(words), phrases: Object.entries(phrases) };
+}
+
+/** The router data of the first package whose data is valid, and an unreadable source per invalid file. */
+export function findRouterData(sources: readonly DefinitionSource[]): {
+	data: RouterData | undefined;
+	unreadable: DefinitionSource[];
+} {
+	let data: RouterData | undefined;
+	const unreadable: DefinitionSource[] = [];
+	const read = <T>(file: string, parse: (file: string) => T): T | undefined => {
+		try {
+			return parse(file);
+		} catch (error) {
+			unreadable.push({ directory: file, unreadable: error instanceof Error ? error.message : String(error) });
+			return undefined;
+		}
+	};
+	for (const { packageRoot } of sources) {
+		if (!packageRoot) continue;
+		const catalog = join(packageRoot, "scripts", "catalog.json");
+		const vocab = join(packageRoot, "scripts", "vocab_pt.json");
+		if (!existsSync(catalog) || !existsSync(vocab)) continue;
+		const agents = read(catalog, readAgents);
+		const vocabulary = read(vocab, readVocabulary);
+		if (agents && vocabulary) data ??= { packageRoot, agents, vocabulary };
+	}
+	return { data, unreadable };
 }
 
 const RouteParams = Type.Object({

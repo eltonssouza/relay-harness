@@ -72,12 +72,13 @@ describe("subagents", () => {
 		contextFiles?: ContextFile[];
 		skills?: Skill[];
 		extension?: ExtensionFactory;
+		excludedToolNames?: string[];
 	}
 
 	async function setup(
 		agents: Record<string, string>,
 		settings: Record<string, unknown> = {},
-		{ contextFiles = [], skills = [], extension }: MainResources = {},
+		{ contextFiles = [], skills = [], extension, excludedToolNames }: MainResources = {},
 	): Promise<Harness> {
 		const extensionsResult = await createTestExtensionsResult([
 			{ name: "subagents", factory: subagentsExtension, builtin: true },
@@ -85,6 +86,7 @@ describe("subagents", () => {
 		]);
 		const harness = await createHarness({
 			settings,
+			excludedToolNames,
 			resourceLoader: {
 				...createTestResourceLoader({ extensionsResult }),
 				getSkills: () => ({ skills, diagnostics: [] }),
@@ -98,6 +100,17 @@ describe("subagents", () => {
 			writeFileSync(join(agentHome, "agents", `${name}.md`), content);
 		vi.stubEnv("RELAY_CODING_AGENT_DIR", agentHome);
 		return harness;
+	}
+
+	/** Writes a `SKILL.md` and loads it as discovery does. */
+	function writeSkill(name: string, frontmatter = "", body = `Steps of ${name}.`): Skill {
+		const dir = mkdtempSync(join(tmpdir(), "relay-subagent-skill-"));
+		skillFolders.push(dir);
+		writeFileSync(
+			join(dir, "SKILL.md"),
+			`---\nname: ${name}\ndescription: Use for ${name}.\n${frontmatter}---\n\n${body}\n`,
+		);
+		return loadSkillsFromDir({ dir, source: "test" }).skills[0];
 	}
 
 	const definition = (name: string, tools: string, body: string) =>
@@ -588,6 +601,19 @@ describe("subagents", () => {
 		expect(notices).toEqual([["2 agent definitions were not loaded. /agents shows why.", "warning"]]);
 	});
 
+	it("warns with another word when a catalog's file did not load", async () => {
+		const harness = await setup({ scout: definition("scout", "Read", "You are scout.") });
+		mkdirSync(join(agentHome, "agent-catalogs", "bad", ".claude-plugin"), { recursive: true });
+		writeFileSync(join(agentHome, "agent-catalogs", "bad", ".claude-plugin", "marketplace.json"), "{");
+		const notices: unknown[] = [];
+		await harness.session.bindExtensions({
+			mode: "tui",
+			uiContext: createTestUiContext({ notify: (message, type) => notices.push([message, type]) }),
+		});
+		expect(notices).toEqual([["1 agent file was not loaded. /agents shows why.", "warning"]]);
+		expect(harness.session.getActiveToolNames()).toContain("agent");
+	});
+
 	it("gives a delegating subagent the route_agent tool when an installed catalog ships routing data", async () => {
 		const harness = await setup({});
 		const route = JSON.parse(readFileSync(ROUTE_FILE, "utf8")) as { agents: Array<{ name: string }> };
@@ -633,19 +659,88 @@ describe("subagents", () => {
 		expect(result.candidates[0].name).toBe("go-expert");
 	});
 
+	describe("tools excluded from the session", () => {
+		const lead = definition("lead", "Read, Bash, WebFetch, Agent", "You are lead.");
+		const worker = definition("worker", "Read, Bash, Skill", "You are worker.");
+		const missing = (names: string) => `Tools your definition names that are not available here: ${names}. Work`;
+
+		/** A session with an installed catalog that ships routing data; lead starts worker, which calls `git status`. */
+		async function delegateTwice(excludedToolNames?: string[]) {
+			const harness = await setup({ lead, worker }, {}, { skills: [writeSkill("review")], excludedToolNames });
+			const orchestrator = join(agentHome, "agent-catalogs", "mini", "orch");
+			mkdirSync(join(agentHome, "agent-catalogs", "mini", ".claude-plugin"), { recursive: true });
+			mkdirSync(join(orchestrator, "scripts"), { recursive: true });
+			writeFileSync(
+				join(agentHome, "agent-catalogs", "mini", ".claude-plugin", "marketplace.json"),
+				JSON.stringify({ plugins: [{ name: "orch", source: "./orch" }] }),
+			);
+			writeFileSync(join(orchestrator, "scripts", "catalog.json"), JSON.stringify({ agents: [] }));
+			writeFileSync(join(orchestrator, "scripts", "vocab_pt.json"), "{}");
+			await harness.session.bindExtensions({});
+			const requests: TranscriptContext[] = [];
+			let called = "";
+			harness.setResponses([
+				fauxAssistantMessage(
+					fauxToolCall("agent", { subagent_type: "lead", description: "Lead", prompt: "Lead it" }),
+				),
+				(context) => {
+					requests.push(context);
+					return fauxAssistantMessage(
+						fauxToolCall("agent", { subagent_type: "worker", description: "Work", prompt: "Do it" }),
+					);
+				},
+				(context) => {
+					requests.push(context);
+					return fauxAssistantMessage(fauxToolCall("bash", { command: "echo ran" }));
+				},
+				(context) => {
+					called = lastMessageText(context);
+					return fauxAssistantMessage("Worked.");
+				},
+				fauxAssistantMessage("Led."),
+				fauxAssistantMessage("Done."),
+			]);
+			await harness.session.prompt("Do it");
+			expect(requests).toHaveLength(2);
+			return { tools: requests.map(toolNames), prompts: requests.map(systemPrompt), called };
+		}
+
+		it("changes nothing when no tool is excluded", async () => {
+			const { tools, prompts, called } = await delegateTwice();
+			expect(tools).toEqual([
+				["agent", "bash", "read", "route_agent"],
+				["bash", "read", "skill"],
+			]);
+			expect(prompts[0]).toContain(missing("WebFetch"));
+			expect(prompts[1]).not.toContain("not available here");
+			expect(prompts[1]).toContain("<name>review</name>");
+			expect(called).toContain("ran");
+		});
+
+		it("keeps bash from a subagent and from the subagents it starts, and tells them", async () => {
+			const { tools, prompts, called } = await delegateTwice(["bash"]);
+			expect(tools).toEqual([
+				["agent", "read", "route_agent"],
+				["read", "skill"],
+			]);
+			expect(prompts[0]).toContain(missing("WebFetch, bash"));
+			expect(prompts[1]).toContain(missing("bash"));
+			expect(called).toContain("Tool bash not found");
+		});
+
+		it("gives neither the skill tool nor the list of skills when skill is excluded", async () => {
+			const { tools, prompts } = await delegateTwice(["skill", "route_agent"]);
+			expect(tools).toEqual([
+				["agent", "bash", "read"],
+				["bash", "read"],
+			]);
+			expect(prompts[1]).toContain(missing("skill"));
+			expect(prompts[1]).not.toContain("<skills>");
+		});
+	});
+
 	describe("project instructions and skills", () => {
 		const projectRules = { path: "/project/AGENTS.md", content: "Restrict the type any." };
-
-		/** Writes a `SKILL.md` and loads it as discovery does. */
-		function writeSkill(name: string, frontmatter = "", body = `Steps of ${name}.`): Skill {
-			const dir = mkdtempSync(join(tmpdir(), "relay-subagent-skill-"));
-			skillFolders.push(dir);
-			writeFileSync(
-				join(dir, "SKILL.md"),
-				`---\nname: ${name}\ndescription: Use for ${name}.\n${frontmatter}---\n\n${body}\n`,
-			);
-			return loadSkillsFromDir({ dir, source: "test" }).skills[0];
-		}
 
 		/** Main session: start each agent in turn. Returns the first request each one sends. */
 		async function firstRequests(harness: Harness, names: string[]): Promise<TranscriptContext[]> {

@@ -10,7 +10,7 @@ import { readFile } from "node:fs/promises";
 import { Text } from "@relay-harness/tui";
 import { Type } from "typebox";
 import { defineTool } from "../../core/extensions/types.ts";
-import { declaredSkillName, renderSkillBlock, type SkillFrontmatter } from "../../core/skills.ts";
+import { declaredSkillName, isUserOnlySkill, renderSkillBlock, type SkillFrontmatter } from "../../core/skills.ts";
 import { formatSkillLabel, readRenderers } from "../../core/tools/renderers/read.ts";
 import { truncateHead } from "../../core/tools/truncate.ts";
 import { keyText } from "../../modes/interactive/components/keybinding-hints.ts";
@@ -60,7 +60,7 @@ export function skillTool() {
 				if (!described || declaredSkillName(skill.filePath, frontmatter) !== name) {
 					return unreadable("it no longer declares this skill");
 				}
-				if (frontmatter["disable-model-invocation"] === true) return userOnly;
+				if (isUserOnlySkill(frontmatter)) return userOnly;
 				body = instructions.trim();
 			} catch (error) {
 				// A YAML message goes on with the source after its first line, which ends with a colon.

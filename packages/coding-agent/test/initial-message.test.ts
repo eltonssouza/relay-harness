@@ -34,15 +34,21 @@ describe("buildInitialMessage", () => {
 		expect(parsed.messages).toEqual([]);
 	});
 
-	test("combines stdin, file text, and first CLI message in one prompt", () => {
-		const parsed = createArgs(["Explain it", "Second message"]);
-		const result = buildInitialMessage({
-			parsed,
-			stdinContent: "stdin\n",
-			fileText: "file\n",
-		});
+	// Piped stdin arrives trimmed.
+	test.each(["stdin", "stdin\n"])(
+		"combines file text, stdin %j, and first CLI message in one prompt",
+		(stdinContent) => {
+			const parsed = createArgs(["Explain it", "Second message"]);
+			const result = buildInitialMessage({ parsed, stdinContent, fileText: "file\n" });
 
-		expect(result.initialMessage).toBe("stdin\nfile\nExplain it");
-		expect(parsed.messages).toEqual(["Second message"]);
+			expect(result.initialMessage).toBe("file\nstdin\nExplain it");
+			expect(parsed.messages).toEqual(["Second message"]);
+		},
+	);
+
+	test("puts stdin after the file text when no CLI message is present", () => {
+		const result = buildInitialMessage({ parsed: createArgs(), stdinContent: "stdin", fileText: "file\n" });
+
+		expect(result.initialMessage).toBe("file\nstdin");
 	});
 });

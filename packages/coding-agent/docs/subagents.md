@@ -22,7 +22,7 @@ Relay reads definitions from these directories, and an earlier one replaces a de
 - `~/.relay/agent/agents/`
 - installed catalogs in `~/.relay/agent/agent-catalogs/`, such as general-agents
 
-`/agents` and `relay agents list` show the loaded definitions and the ones that were rejected, with the reason.
+`/agents` and `relay agents list` show the loaded definitions and the ones that were rejected, with the reason. An installed catalog with an invalid `marketplace.json`, or with invalid routing data, is listed there too, and the other catalogs still load.
 
 | Field | Meaning |
 |---|---|
@@ -32,6 +32,8 @@ Relay reads definitions from these directories, and an earlier one replaces a de
 | `disallowedTools` | Tools to remove from `tools` or from the default set. An unknown name rejects the definition. |
 | `omitClaudeMd` | `true` leaves out the project's context files, such as `AGENTS.md`. Default: `false`. |
 | `model` | `haiku`, `sonnet`, or `opus` (the `fast`, `balanced`, and `strong` capability tiers), a tier name, a model as `provider/model` or as an ID of the session's provider, or `inherit` (the default) for the session's model. |
+
+A tool excluded with `--exclude-tools` or `excludeTools` is excluded in every subagent too, whatever its definition lists, and the subagent is told that it is not available.
 
 For a read-only role, list its tools in `tools`, without `Bash` and `Agent`. Denying `Write` and `Edit` is not enough: `bash` can also write, and a denial does not pass on to the agents a subagent starts. Such a role cannot run tests or a linter either.
 
@@ -66,7 +68,7 @@ Both are sent with every request of the subagent, and `subagents.maxTokens` adds
 relay agents install
 ```
 
-Relay installs the commit pinned in its source, not a branch, so the agents read and run a reviewed revision. The install leaves out the collection's test suites, icons, and GitHub Copilot copies (about 34 MB remain). `--from <path>` installs a local copy on a machine without network access. A catalog is a folder with `.claude-plugin/marketplace.json`; each plugin it lists keeps its definitions in `agents/*.md`.
+Relay installs the commit pinned in its source, not a branch, so the agents read and run a reviewed revision. The install leaves out the collection's test suites, icons, and GitHub Copilot copies (about 34 MB remain). `--from <path>` installs a local copy on a machine without network access. When the `marketplace.json`, a plugin's `agents` folder or the routing data of the new collection cannot be used, the install fails with the reason and the earlier one stays. A catalog is a folder with `.claude-plugin/marketplace.json`; each plugin it lists keeps its definitions in `agents/*.md`.
 
 The agents' skill and lookup scripts need Python 3 on PATH. Without it the agents still run, and the install says that the scripts are unavailable.
 

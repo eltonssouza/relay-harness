@@ -3492,6 +3492,7 @@ export class AgentSession {
 				getSystemPromptOptions: () => this._runSystemPromptOptions ?? this._baseSystemPromptOptions,
 				executeTool: (callerId, name, args, options) => this._executeNestedToolCall(callerId, name, args, options),
 				getCallableTools: () => this._getCallableTools(),
+				getExcludedTools: () => [...(this._excludedToolNames ?? [])],
 				getHarnessConstraints: () => this._harnessCore.core.engine.constraints(),
 				recordDelegatedEffects: (outcomes) => this._harnessCore.core.recordDelegatedEffects(outcomes),
 			},

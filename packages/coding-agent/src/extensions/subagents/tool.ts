@@ -280,16 +280,18 @@ async function runSubagent(
 	const settings = options.settings();
 	const model = subagentModel(definition, ctx, settings);
 	if (!model) throw new Error("no model is selected");
-	const delegates = definition.tools.includes("agent") && options.depth + 1 < options.limits.maxDepth;
+	// Checked here too, not only by the subagent's session: its prompt must not name a tool it lacks.
+	const excluded = ctx.excludedTools();
+	const tools = definition.tools.filter((tool) => !excluded.includes(tool));
+	const delegates = tools.includes("agent") && options.depth + 1 < options.limits.maxDepth;
 	// A subagent that delegates also routes, when an installed catalog ships routing data.
-	const routes = delegates && options.router?.() !== undefined;
+	const routes = delegates && !excluded.includes("route_agent") && options.router?.() !== undefined;
 	// Always the main session's: this agent's own prompt may leave them out. Copied, because an extension
 	// can change the options of the run while the subagent works.
 	const { contextFiles, skills } =
 		options.resources ?? normalizeBuildSystemPromptOptions(ctx.getSystemPromptOptions());
 	// Without a skill the model may start, there is nothing to load.
-	const loadsSkills =
-		definition.tools.includes("skill") && (skills ?? []).some((skill) => !skill.disableModelInvocation);
+	const loadsSkills = tools.includes("skill") && (skills ?? []).some((skill) => !skill.disableModelInvocation);
 	const outcomes: DelegatedOutcome[] = [];
 	const customTools = [
 		...(delegates
@@ -310,19 +312,22 @@ async function runSubagent(
 		...(routes && options.router ? [routeAgentTool(options.router)] : []),
 		...(loadsSkills ? [skillTool()] : []),
 	];
+	const unavailable = [...definition.unavailableTools, ...definition.tools.filter((tool) => excluded.includes(tool))];
 	const missingTools =
-		definition.unavailableTools.length > 0
-			? `\n\nTools your definition names that are not available here: ${definition.unavailableTools.join(", ")}. Work without them, and say in your report what you could not check or ask.`
+		unavailable.length > 0
+			? `\n\nTools your definition names that are not available here: ${unavailable.join(", ")}. Work without them, and say in your report what you could not check or ask.`
 			: "";
 	const { session } = await createAgentSession({
 		cwd: ctx.cwd,
 		model,
 		modelRuntime: ctx.modelRegistry.modelRuntime,
 		tools: [
-			...definition.tools.filter((tool) => tool !== "agent" && (tool !== "skill" || loadsSkills)),
+			...tools.filter((tool) => tool !== "agent" && (tool !== "skill" || loadsSkills)),
 			...(delegates ? ["agent"] : []),
 			...(routes ? ["route_agent"] : []),
 		],
+		// The agents this one starts take the names from its session.
+		excludeTools: [...excluded],
 		customTools,
 		resourceLoader: subagentResourceLoader(
 			`${agentPrompt(definition)}${missingTools}\n\nWorking directory: ${ctx.cwd}`,

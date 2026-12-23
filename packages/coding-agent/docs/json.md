@@ -187,7 +187,7 @@ A direct RPC [`bash`](rpc-commands.md#bash) command emits one `bash_execution_up
 {"type":"bash_execution_update","id":"req-1","delta":"total 48\n"}
 ```
 
-RPC also adds `extension_error` when an extension handler throws:
+RPC also adds `extension_error` when an extension handler throws, or when the file of a `/skill:` command cannot be read. For a skill file, `extensionPath` is the path of that file and `event` is `"skill_expansion"`.
 
 ```json
 {"type":"extension_error","extensionPath":"/path/to/extension.ts","event":"tool_call","error":"Error message"}

@@ -9,22 +9,25 @@
 import { join } from "node:path";
 import { CONFIG_DIR_NAME, getAgentDir } from "../../config.ts";
 import type { ExtensionAPI, ExtensionToolContext } from "../../core/extensions/types.ts";
+import { singleLineText } from "../../utils/untrusted-text.ts";
 import { installedCatalogSources } from "./catalogs.ts";
 import { type AgentCatalog, type DefinitionSource, loadAgentCatalog } from "./definitions.ts";
 import { findRouterData, routeAgentTool } from "./route.ts";
 import { agentTool, Limiter, type SubagentLimits, subagentLimits } from "./tool.ts";
 
-/** Directories that hold agent definitions, in precedence order. */
+/** Directories that hold agent definitions, in precedence order, and the catalog files that cannot be read. */
 export function definitionSources(ctx: Pick<ExtensionToolContext, "cwd" | "isProjectTrusted">): DefinitionSource[] {
 	const agentDir = getAgentDir();
+	const installed = installedCatalogSources(agentDir);
 	return [
 		...(ctx.isProjectTrusted() ? [{ directory: join(ctx.cwd, CONFIG_DIR_NAME, "agents") }] : []),
 		{ directory: join(agentDir, "agents") },
-		...installedCatalogSources(agentDir),
+		...installed,
+		...findRouterData(installed).unreadable,
 	];
 }
 
-/** The catalog as lines for `/agents` and `relay agents list`. */
+/** The catalog for `/agents` and `relay agents list`: one line per entry, whatever its file contains. */
 export function describeCatalog(catalog: AgentCatalog): string[] {
 	if (catalog.agents.length === 0 && catalog.rejected.length === 0) {
 		return ["No agent definitions. Install general-agents with `relay agents install`."];
@@ -43,12 +46,12 @@ export function describeCatalog(catalog: AgentCatalog): string[] {
 	return [
 		...catalog.agents.map((agent) => `${agent.name} (${model(agent)}; ${tools(agent)})`),
 		...catalog.rejected.map((rejected) => `not loaded: ${rejected.filePath}: ${rejected.reason}`),
-	];
+	].map(singleLineText);
 }
 
 export default function subagentsExtension(relay: ExtensionAPI): void {
 	const limits = (): SubagentLimits => subagentLimits(relay.getSettings().subagents);
-	const router = () => findRouterData(installedCatalogSources(getAgentDir()));
+	const router = () => findRouterData(installedCatalogSources(getAgentDir())).data;
 	relay.registerTool(
 		agentTool({
 			depth: 1,
@@ -71,7 +74,9 @@ export default function subagentsExtension(relay: ExtensionAPI): void {
 	relay.on("session_start", (_event, ctx) => {
 		const { agents, rejected } = loadAgentCatalog(definitionSources(ctx));
 		if (rejected.length > 0) {
-			const count = rejected.length === 1 ? "1 agent definition was" : `${rejected.length} agent definitions were`;
+			// A catalog's file, such as marketplace.json, is not a definition.
+			const kind = rejected.every(({ filePath }) => filePath.endsWith(".md")) ? "agent definition" : "agent file";
+			const count = rejected.length === 1 ? `1 ${kind} was` : `${rejected.length} ${kind}s were`;
 			ctx.ui.notify(`${count} not loaded. /agents shows why.`, "warning");
 		}
 		const active = relay.getActiveTools();
