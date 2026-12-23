@@ -394,6 +394,11 @@ export interface ExtensionToolContext extends ExtensionContext {
 	 * errors come back as `isError: true`.
 	 */
 	executeTool(name: string, args: unknown, options?: ExecuteToolOptions): Promise<AgentToolCallOutcome>;
+	/**
+	 * The options the current run's system prompt was built from, with the changes `before_agent_start`
+	 * handlers made: for example the skills and context files the prompt shows.
+	 */
+	getSystemPromptOptions(): BuildSystemPromptOptions;
 	/** The developer's constraints the session's harness recorded, to hand to a delegated agent. */
 	harnessConstraints(): readonly DeveloperConstraint[];
 	/**
@@ -408,7 +413,10 @@ export interface ExtensionToolContext extends ExtensionContext {
  * Includes session control methods only safe in user-initiated commands.
  */
 export interface ExtensionCommandContext extends ExtensionContext {
-	/** Get the current base system-prompt construction options. */
+	/**
+	 * Get the system-prompt construction options: during a run, those its prompt was built from, with the
+	 * changes `before_agent_start` handlers made; outside a run, the base options as loaded.
+	 */
 	getSystemPromptOptions(): BuildSystemPromptOptions;
 
 	/** Wait for the agent to finish streaming */

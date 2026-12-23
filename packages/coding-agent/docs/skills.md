@@ -42,13 +42,17 @@ Use relative paths from the skill directory when referring to bundled files. Rel
 
 At startup, Relay scans configured skill locations and adds each skill’s name, description, and path to the system prompt. It does not add the full instructions.
 
-When a task matches, the model reads `SKILL.md` and follows its instructions. This keeps detailed guidance out of context until it is needed. A model might fail to load a relevant skill, so use `/skill:name` when you need to force it.
+When a task matches, the model calls the `skill` tool with the skill's name and follows the instructions it returns. When that tool is not active, for example because `--tools` does not name it, the model reads `SKILL.md` instead. This keeps detailed guidance out of context until it is needed. A model might fail to load a relevant skill, so use `/skill:name` when you need to force it.
 
 Arguments after `/skill:name` are appended to the loaded instructions as a user request:
 
 ```text
 /skill:pdf-tools extract report.pdf
 ```
+
+In `SKILL.md`, `${CLAUDE_SKILL_DIR}` stands for the skill's directory, for example in `node "${CLAUDE_SKILL_DIR}/scripts/extract.mjs"`. The `skill` tool and `/skill:name` replace it with the path, written with forward slashes. It is not replaced in the other files of the skill, or when the model reads `SKILL.md` itself.
+
+The `skill` tool comes from a built-in extension. Another [extension](extensions.md) that registers a tool named `skill` replaces it.
 
 Set `disable-model-invocation: true` in frontmatter when a skill should be available only through its explicit command. The `enableSkillCommands` [setting](settings.md) controls whether skill commands appear in interactive command discovery; manually entered `/skill:name` commands still work.
 
