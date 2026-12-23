@@ -35,8 +35,13 @@ export function describeCatalog(catalog: AgentCatalog): string[] {
 			: agent.model.kind === "tier"
 				? agent.model.tier
 				: agent.model.ref;
+	const tools = (agent: AgentCatalog["agents"][number]) =>
+		[
+			agent.tools.join(", ") || "no tools",
+			...(agent.unavailableTools.length > 0 ? [`not available: ${agent.unavailableTools.join(", ")}`] : []),
+		].join("; ");
 	return [
-		...catalog.agents.map((agent) => `${agent.name} (${model(agent)}; ${agent.tools.join(", ")})`),
+		...catalog.agents.map((agent) => `${agent.name} (${model(agent)}; ${tools(agent)})`),
 		...catalog.rejected.map((rejected) => `not loaded: ${rejected.filePath}: ${rejected.reason}`),
 	];
 }
@@ -64,9 +69,14 @@ export default function subagentsExtension(relay: ExtensionAPI): void {
 		},
 	});
 	relay.on("session_start", (_event, ctx) => {
+		const { agents, rejected } = loadAgentCatalog(definitionSources(ctx));
+		if (rejected.length > 0) {
+			const count = rejected.length === 1 ? "1 agent definition was" : `${rejected.length} agent definitions were`;
+			ctx.ui.notify(`${count} not loaded. /agents shows why.`, "warning");
+		}
 		const active = relay.getActiveTools();
 		const added = [
-			...(!active.includes("agent") && loadAgentCatalog(definitionSources(ctx)).agents.length > 0 ? ["agent"] : []),
+			...(!active.includes("agent") && agents.length > 0 ? ["agent"] : []),
 			...(!active.includes("route_agent") && router() ? ["route_agent"] : []),
 		];
 		if (added.length > 0) relay.setActiveTools([...active, ...added]);

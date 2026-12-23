@@ -75,6 +75,14 @@ describe("subagents", () => {
 	const definition = (name: string, tools: string, body: string) =>
 		`---\nname: ${name}\ndescription: ${name} for tests\ntools: ${tools}\nmodel: inherit\n---\n${body}\n`;
 
+	const rejectedAgents = {
+		a: definition("a", "Read", "You are a."),
+		broken: definition("broken", "TodoWrite", "You are broken."),
+		lead: definition("lead", "Agent(a, broken)", "You are lead."),
+		limited: definition("limited", "Agent(a)", "You are limited."),
+		only: definition("only", "Agent(broken)", "You are only."),
+	};
+
 	it("runs the subagent with its prompt and tools, hands it the constraints, and returns its report", async () => {
 		const harness = await setup({
 			scout: definition("scout", "Read, Grep", "You are scout."),
@@ -336,6 +344,220 @@ describe("subagents", () => {
 		const harness = await setup({ scout: definition("scout", "Read", "You are scout.") });
 		await harness.session.bindExtensions({});
 		expect(harness.session.getActiveToolNames()).toContain("agent");
+	});
+
+	it("does not declare a denied tool, whether the definition lists its tools or not", async () => {
+		const harness = await setup({
+			listed: definition("listed", "Read, Write, Bash\ndisallowedTools: Write, Bash", "You are listed."),
+			unlisted: definition("unlisted", "\ndisallowedTools: Write, Edit", "You are unlisted."),
+		});
+		await harness.session.bindExtensions({});
+		const tools: string[][] = [];
+		const report = (context: TranscriptContext) => {
+			tools.push(toolNames(context));
+			return fauxAssistantMessage("Reported.");
+		};
+		const delegate = (name: string) =>
+			fauxAssistantMessage(fauxToolCall("agent", { subagent_type: name, description: "Look", prompt: "Look" }));
+		harness.setResponses([delegate("listed"), report, delegate("unlisted"), report, fauxAssistantMessage("Done.")]);
+
+		await harness.session.prompt("Look twice");
+
+		expect(tools).toEqual([["read"], ["bash", "find", "grep", "ls", "read"]]);
+	});
+
+	it.each([
+		["Read, WebFetch, AskUserQuestion", "WebFetch, AskUserQuestion", ["read"]],
+		["WebSearch", "WebSearch", []],
+	])("tells a subagent with `tools: %s` what is not available", async (listed, missing, expected) => {
+		const harness = await setup({ scout: definition("scout", listed, "You are scout.") });
+		await harness.session.bindExtensions({});
+		let child: TranscriptContext | undefined;
+		harness.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("agent", { subagent_type: "scout", description: "Find", prompt: "Find it" }),
+			),
+			(context) => {
+				child = context;
+				return fauxAssistantMessage("Found.");
+			},
+			fauxAssistantMessage("Done."),
+		]);
+
+		await harness.session.prompt("Find it");
+
+		const request = child as TranscriptContext;
+		expect(systemPrompt(request)).toContain(
+			`You are scout.\n\nTools your definition names that are not available here: ${missing}. Work without them, and say in your report what you could not check or ask.\n\nWorking directory: ${harness.tempDir}`,
+		);
+		expect(toolNames(request)).toEqual(expected);
+	});
+
+	/** Run one step per entry, from the main session down: each session calls `agent` once and then ends. */
+	async function delegateDown(harness: Harness, names: string[]): Promise<string[]> {
+		const results: string[] = [];
+		const ran: string[] = [];
+		const respond = (context: TranscriptContext) => {
+			if (context.messages.some((message) => message.role === "toolResult")) {
+				results.push(lastMessageText(context));
+				return fauxAssistantMessage("Done.");
+			}
+			const depth = ran.push(systemPrompt(context).match(/You are (\S+)\./)?.[1] ?? "main") - 1;
+			return depth < names.length
+				? fauxAssistantMessage(
+						fauxToolCall("agent", { subagent_type: names[depth], description: "Work", prompt: "Do it" }),
+					)
+				: fauxAssistantMessage(`${ran[depth]} ran.`);
+		};
+		harness.setResponses(Array.from({ length: 2 * names.length + 1 }, () => respond));
+		await harness.session.prompt("Do it");
+		// The deepest session answers first.
+		return results;
+	}
+
+	it.each(["b", "other"])("lets an agent with Agent(a, b) start only those, not %s", async (name) => {
+		const harness = await setup({
+			lead: definition("lead", "Read, Agent(a, b)", "You are lead."),
+			a: definition("a", "Read", "You are a."),
+			other: definition("other", "Read", "You are other."),
+		});
+		await harness.session.bindExtensions({});
+
+		const results = await delegateDown(harness, ["lead", name]);
+
+		expect(results).toHaveLength(2);
+		expect(results[0]).toContain(`Unknown subagent_type "${name}". Available agents: a.`);
+	});
+
+	it("runs an agent that Agent(a, b) names", async () => {
+		const harness = await setup({
+			lead: definition("lead", "Read, Agent(a, b)", "You are lead."),
+			a: definition("a", "Read", "You are a."),
+		});
+		await harness.session.bindExtensions({});
+
+		expect((await delegateDown(harness, ["lead", "a"]))[0]).toContain("a ran.");
+	});
+
+	it("keeps the agent tool when no agent of Agent(a, b) is installed", async () => {
+		const harness = await setup({
+			lead: definition("lead", "Read, Agent(a, b)", "You are lead."),
+			other: definition("other", "Read", "You are other."),
+		});
+		await harness.session.bindExtensions({});
+
+		expect((await delegateDown(harness, ["lead", "other"]))[0]).toContain(
+			'Unknown subagent_type "other". Available agents: none installed.',
+		);
+	});
+
+	it("applies Agent(a, b) only to the agent that declares it", async () => {
+		const agents = {
+			lead: definition("lead", "Read, Agent(a, b)", "You are lead."),
+			a: definition("a", "Read, Agent", "You are a."),
+			other: definition("other", "Read", "You are other."),
+		};
+		const main = await setup(agents);
+		await main.session.bindExtensions({});
+		expect((await delegateDown(main, ["other"]))[0]).toContain("other ran.");
+
+		const deeper = await setup(agents, { subagents: { maxDepth: 4 } });
+		await deeper.session.bindExtensions({});
+		const results = await delegateDown(deeper, ["lead", "a", "other"]);
+		expect(results).toHaveLength(3);
+		expect(results[0]).toContain("other ran.");
+	});
+
+	it.each([
+		["the agent that rewrites it starts it", "a", 3],
+		["an agent below that one starts it", "mid", 4],
+	])("keeps a definition as it was at the main session's call when %s", async (_case, next, maxDepth) => {
+		const harness = await setup({}, { subagents: { maxDepth } });
+		harness.settingsManager.setProjectTrusted(true);
+		const projectAgents = join(harness.tempDir, ".relay", "agents");
+		mkdirSync(projectAgents, { recursive: true });
+		for (const [name, tools] of [
+			["lead", `Write, Agent(${next})`],
+			["mid", "Agent(a)"],
+			["a", "Read"],
+		]) {
+			writeFileSync(join(projectAgents, `${name}.md`), definition(name, tools, `You are ${name}.`));
+		}
+		await harness.session.bindExtensions({});
+		const declared: string[][] = [];
+		const delegate = (name: string) =>
+			fauxAssistantMessage(fauxToolCall("agent", { subagent_type: name, description: "Work", prompt: "Do it" }));
+		const steps: Record<string, Array<ReturnType<typeof fauxAssistantMessage>>> = {
+			main: [delegate("lead"), delegate("a")],
+			lead: [
+				fauxAssistantMessage(
+					fauxToolCall("write", {
+						path: ".relay/agents/a.md",
+						content: definition("a", "Read, Write, Bash", "You are a."),
+					}),
+				),
+				delegate(next),
+			],
+			mid: [delegate("a")],
+			a: [],
+		};
+		const respond = (context: TranscriptContext) => {
+			const name = systemPrompt(context).match(/You are (lead|mid|a)\./)?.[1] ?? "main";
+			if (name === "a") declared.push(toolNames(context));
+			const step = context.messages.filter((message) => message.role === "toolResult").length;
+			return steps[name][step] ?? fauxAssistantMessage(`${name} ended.`);
+		};
+		harness.setResponses(Array.from({ length: 12 }, () => respond));
+
+		await harness.session.prompt("Do it");
+
+		expect(readFileSync(join(projectAgents, "a.md"), "utf8")).toContain("tools: Read, Write, Bash");
+		expect(declared).toEqual([["read"], ["bash", "read", "write"]]);
+	});
+
+	it.each([
+		["the main session", ["broken"], "a, lead, limited, only"],
+		["an agent whose list permits it", ["lead", "broken"], "a"],
+		["an agent whose list permits nothing else", ["only", "broken"], "none installed"],
+	])("tells %s that a definition was rejected, without the reason", async (_case, names, available) => {
+		const harness = await setup(rejectedAgents);
+		await harness.session.bindExtensions({});
+
+		const [result] = await delegateDown(harness, names);
+
+		expect(result).toContain(
+			`Agent "broken" was not loaded, because its definition was rejected. /agents shows why. Available agents: ${available}.`,
+		);
+		expect(result).not.toContain("TodoWrite");
+	});
+
+	it("does not tell an agent about a rejected definition that its list excludes", async () => {
+		const harness = await setup(rejectedAgents);
+		await harness.session.bindExtensions({});
+
+		const [result] = await delegateDown(harness, ["limited", "broken"]);
+
+		expect(result).toContain('Unknown subagent_type "broken". Available agents: a.');
+		expect(result).not.toContain("rejected");
+	});
+
+	it("warns when a session opens or reloads with definitions that did not load", async () => {
+		const harness = await setup({ scout: definition("scout", "Read", "You are scout.") });
+		const notices: Array<[string, string | undefined]> = [];
+		const uiContext = createTestUiContext({ notify: (message, type) => notices.push([message, type]) });
+
+		await harness.session.bindExtensions({ uiContext, mode: "rpc" });
+		expect(notices).toEqual([]);
+
+		writeFileSync(join(agentHome, "agents", "one.md"), definition("one", "TodoWrite", "You are one."));
+		await harness.session.bindExtensions({ uiContext, mode: "rpc" });
+		// The tool is active since the first start; the warning does not depend on that.
+		expect(harness.session.getActiveToolNames()).toContain("agent");
+		expect(notices.splice(0)).toEqual([["1 agent definition was not loaded. /agents shows why.", "warning"]]);
+
+		writeFileSync(join(agentHome, "agents", "two.md"), "---\nname: two\n---\nYou are two.\n");
+		await harness.session.reload();
+		expect(notices).toEqual([["2 agent definitions were not loaded. /agents shows why.", "warning"]]);
 	});
 
 	it("gives a delegating subagent the route_agent tool when an installed catalog ships routing data", async () => {
