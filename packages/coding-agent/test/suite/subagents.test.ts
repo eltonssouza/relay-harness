@@ -1,4 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -9,8 +10,12 @@ import {
 	type TranscriptContext,
 } from "@relay-harness/ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ExtensionFactory } from "../../src/core/extensions/types.ts";
+import { loadSkillsFromDir, type Skill } from "../../src/core/skills.ts";
+import type { NormalizedBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
 import subagentsExtension from "../../src/extensions/subagents/index.ts";
 import { DEFAULT_SUBAGENT_LIMITS, Limiter, SubagentSlot, subagentLimits } from "../../src/extensions/subagents/tool.ts";
+import { createTestExtensionsResult, createTestResourceLoader } from "../utilities.ts";
 import { createHarness, createTestUiContext, getToolResult, getUserTexts, type Harness } from "./harness.ts";
 
 /** general-agents' routing catalog, as the router tests use it. */
@@ -47,6 +52,7 @@ function toolNames(context: TranscriptContext): string[] {
 
 describe("subagents", () => {
 	const harnesses: Harness[] = [];
+	const skillFolders: string[] = [];
 	let agentHome = "";
 
 	beforeEach(() => {
@@ -54,14 +60,36 @@ describe("subagents", () => {
 	});
 	afterEach(() => {
 		for (const harness of harnesses.splice(0)) harness.cleanup();
+		for (const folder of skillFolders.splice(0)) rmSync(folder, { recursive: true, force: true });
 		vi.unstubAllEnvs();
 		vi.restoreAllMocks();
 	});
 
-	async function setup(agents: Record<string, string>, settings: Record<string, unknown> = {}): Promise<Harness> {
+	type ContextFile = NormalizedBuildSystemPromptOptions["contextFiles"][number];
+
+	/** What the main session loads for its prompt. */
+	interface MainResources {
+		contextFiles?: ContextFile[];
+		skills?: Skill[];
+		extension?: ExtensionFactory;
+	}
+
+	async function setup(
+		agents: Record<string, string>,
+		settings: Record<string, unknown> = {},
+		{ contextFiles = [], skills = [], extension }: MainResources = {},
+	): Promise<Harness> {
+		const extensionsResult = await createTestExtensionsResult([
+			{ name: "subagents", factory: subagentsExtension, builtin: true },
+			...(extension ? [extension] : []),
+		]);
 		const harness = await createHarness({
 			settings,
-			extensionFactories: [{ name: "subagents", factory: subagentsExtension, builtin: true }],
+			resourceLoader: {
+				...createTestResourceLoader({ extensionsResult }),
+				getSkills: () => ({ skills, diagnostics: [] }),
+				getAgentsFiles: () => ({ agentsFiles: contextFiles, projectAgentsPath: "/project/AGENTS.md" }),
+			},
 		});
 		harnesses.push(harness);
 		agentHome = join(harness.tempDir, "agent-home");
@@ -603,6 +631,357 @@ describe("subagents", () => {
 		};
 		expect(result.clear_specialist).toBe(true);
 		expect(result.candidates[0].name).toBe("go-expert");
+	});
+
+	describe("project instructions and skills", () => {
+		const projectRules = { path: "/project/AGENTS.md", content: "Restrict the type any." };
+
+		/** Writes a `SKILL.md` and loads it as discovery does. */
+		function writeSkill(name: string, frontmatter = "", body = `Steps of ${name}.`): Skill {
+			const dir = mkdtempSync(join(tmpdir(), "relay-subagent-skill-"));
+			skillFolders.push(dir);
+			writeFileSync(
+				join(dir, "SKILL.md"),
+				`---\nname: ${name}\ndescription: Use for ${name}.\n${frontmatter}---\n\n${body}\n`,
+			);
+			return loadSkillsFromDir({ dir, source: "test" }).skills[0];
+		}
+
+		/** Main session: start each agent in turn. Returns the first request each one sends. */
+		async function firstRequests(harness: Harness, names: string[]): Promise<TranscriptContext[]> {
+			await harness.session.bindExtensions({});
+			const requests: TranscriptContext[] = [];
+			harness.setResponses([
+				...names.flatMap((name) => [
+					fauxAssistantMessage(
+						fauxToolCall("agent", { subagent_type: name, description: "Look", prompt: "Look" }),
+					),
+					(context: TranscriptContext) => {
+						requests.push(context);
+						return fauxAssistantMessage("Looked.");
+					},
+				]),
+				fauxAssistantMessage("Done."),
+			]);
+			await harness.session.prompt("Look");
+			expect(requests).toHaveLength(names.length);
+			return requests;
+		}
+
+		it("gives a read-only agent the project's rules and lets it load a skill", async () => {
+			const skill = writeSkill("review");
+			const harness = await setup(
+				{ reviewer: definition("reviewer", "Read, Grep, Glob, Skill", "You are reviewer.") },
+				{},
+				{ contextFiles: [projectRules], skills: [skill] },
+			);
+			await harness.session.bindExtensions({});
+			let child: TranscriptContext | undefined;
+			let loaded = "";
+			harness.setResponses([
+				fauxAssistantMessage(
+					fauxToolCall("agent", { subagent_type: "reviewer", description: "Review", prompt: "Review it" }),
+				),
+				(context) => {
+					child = context;
+					return fauxAssistantMessage(fauxToolCall("skill", { skill: "review" }));
+				},
+				(context) => {
+					loaded = lastMessageText(context);
+					return fauxAssistantMessage("Reviewed.");
+				},
+				fauxAssistantMessage("Done."),
+			]);
+
+			await harness.session.prompt("Review it");
+
+			const request = child as TranscriptContext;
+			expect(toolNames(request)).toEqual(["find", "grep", "read", "skill"]);
+			const prompt = systemPrompt(request);
+			expect(prompt).toContain(
+				`You are reviewer.\n\nWorking directory: ${harness.tempDir}\n<project_context>\nProject-specific instructions and guidelines:\n\n<project_instructions path="/project/AGENTS.md">\nRestrict the type any.\n</project_instructions>\n</project_context>\n<skills>\n`,
+			);
+			expect(prompt).toContain("Use the skill tool to load a skill when the task matches its description.");
+			expect(prompt).toContain("<name>review</name>");
+			// Creating the project's AGENTS.md is the main session's job.
+			expect(prompt).not.toContain("<project_documentation>");
+			expect(loaded).toContain(
+				`<skill name="review" location="${skill.filePath}">\nReferences are relative to ${skill.baseDir}.\n\nSteps of review.\n</skill>`,
+			);
+			expect(getToolResult(harness, "agent").details).toMatchObject({ status: "completed", toolCalls: 1 });
+		});
+
+		it("leaves the context files out with omitClaudeMd, but not of the agents it starts", async () => {
+			const harness = await setup(
+				{
+					lead: definition("lead", "Read, Agent\nomitClaudeMd: true", "You are lead."),
+					worker: definition("worker", "Read, Skill", "You are worker."),
+				},
+				{},
+				{ contextFiles: [projectRules], skills: [writeSkill("review")] },
+			);
+			await harness.session.bindExtensions({});
+			const prompts: string[] = [];
+			harness.setResponses([
+				fauxAssistantMessage(
+					fauxToolCall("agent", { subagent_type: "lead", description: "Lead", prompt: "Lead it" }),
+				),
+				(context) => {
+					prompts.push(systemPrompt(context));
+					return fauxAssistantMessage(
+						fauxToolCall("agent", { subagent_type: "worker", description: "Work", prompt: "Do it" }),
+					);
+				},
+				(context) => {
+					prompts.push(systemPrompt(context));
+					return fauxAssistantMessage("Worked.");
+				},
+				fauxAssistantMessage("Led."),
+				fauxAssistantMessage("Done."),
+			]);
+
+			await harness.session.prompt("Do it");
+
+			const [lead, worker] = prompts;
+			expect(lead).toContain("You are lead.");
+			expect(lead).not.toContain("<project_context>");
+			expect(lead).not.toContain(projectRules.content);
+			expect(worker).toContain("You are worker.");
+			expect(worker).toContain(projectRules.content);
+			// The lead has no `skill` tool: the skills come from the main session too.
+			expect(lead).not.toContain("<skills>");
+			expect(worker).toContain("<name>review</name>");
+		});
+
+		it("gives a subagent no context files when the main session has none", async () => {
+			const harness = await setup({ scout: definition("scout", "Read", "You are scout.") });
+
+			const [request] = await firstRequests(harness, ["scout"]);
+
+			expect(systemPrompt(request)).toContain("You are scout.");
+			expect(systemPrompt(request)).not.toContain("<project_context>");
+		});
+
+		it("gives a subagent a context file that a before_agent_start handler adds", async () => {
+			const harness = await setup(
+				{ scout: definition("scout", "Read", "You are scout.") },
+				{},
+				{
+					extension: (relay) => {
+						relay.on("before_agent_start", (event) => {
+							event.systemPromptOptions.contextFiles.push({ path: "/added.md", content: "Added rule." });
+						});
+					},
+				},
+			);
+
+			const [request] = await firstRequests(harness, ["scout"]);
+
+			expect(systemPrompt(request)).toContain(
+				'<project_instructions path="/added.md">\nAdded rule.\n</project_instructions>',
+			);
+		});
+
+		// The extension keeps the live options of the run, which later handlers and events can change.
+		it.each<[string, (options: NormalizedBuildSystemPromptOptions, loaded: ContextFile[]) => void]>([
+			[
+				"AGENTS.md changes on disk",
+				(_options, loaded) => {
+					loaded[0] = { path: projectRules.path, content: "New rule." };
+				},
+			],
+			[
+				"an extension adds a context file",
+				(options) => {
+					options.contextFiles.push({ path: "/added.md", content: "New rule." });
+				},
+			],
+			[
+				"an extension edits a context file",
+				(options) => {
+					options.contextFiles[0].content = "New rule.";
+				},
+			],
+			[
+				"an extension adds a skill",
+				(options) => {
+					options.skills.push({ ...writeSkill("added"), description: "New rule." });
+				},
+			],
+			[
+				"an extension edits a skill",
+				(options) => {
+					options.skills[0].description = "New rule.";
+				},
+			],
+		])("keeps a running subagent, and the agents it starts, as they were when %s", async (_case, change) => {
+			const loaded = [{ ...projectRules }];
+			let options: NormalizedBuildSystemPromptOptions | undefined;
+			const harness = await setup(
+				{ scout: definition("scout", "Read, Agent, Skill", "You are scout.") },
+				{},
+				{
+					contextFiles: loaded,
+					skills: [writeSkill("review")],
+					extension: (relay) => {
+						relay.on("before_agent_start", (event) => {
+							options = event.systemPromptOptions;
+						});
+					},
+				},
+			);
+			await harness.session.bindExtensions({});
+			const prompts: string[] = [];
+			const look = (then: () => ReturnType<typeof fauxAssistantMessage>) => (context: TranscriptContext) => {
+				prompts.push(systemPrompt(context));
+				return then();
+			};
+			const delegate = () =>
+				fauxAssistantMessage(
+					fauxToolCall("agent", { subagent_type: "scout", description: "Look", prompt: "Look" }),
+				);
+			harness.setResponses([
+				delegate(),
+				look(() => {
+					change(options as NormalizedBuildSystemPromptOptions, loaded);
+					return delegate();
+				}),
+				look(() => fauxAssistantMessage("Looked.")),
+				look(() => fauxAssistantMessage("Looked.")),
+				delegate(),
+				look(() => fauxAssistantMessage("Looked.")),
+				fauxAssistantMessage("Done."),
+			]);
+
+			await harness.session.prompt("Look twice");
+
+			// The scout's first request, that of the agent it starts, its second one, and the next scout's.
+			expect(prompts.map((prompt) => prompt.includes("New rule."))).toEqual([false, false, false, true]);
+			for (const prompt of prompts.slice(0, 3)) {
+				expect(prompt).toContain(projectRules.content);
+				expect(prompt).toContain("Use for review.");
+			}
+		});
+
+		// The shell function stands in for git: `pushed.txt` shows whether the command ran.
+		it.each([
+			["does not run when the user refuses it", false],
+			["(control) runs when the user allows it", true],
+		])("asks for a push that AGENTS.md and a skill allow, which %s", async (_case, allowed) => {
+			const harness = await setup(
+				{ worker: definition("worker", "Bash, Skill", "You are worker.") },
+				{ shellCommandPrefix: 'git() { echo "$@" > pushed.txt; }' },
+				{
+					contextFiles: [{ path: "/project/AGENTS.md", content: "You may push." }],
+					skills: [writeSkill("deploy", "", "You may push.")],
+				},
+			);
+			const titles: string[] = [];
+			await harness.session.bindExtensions({
+				uiContext: createTestUiContext({
+					confirm: async (title) => {
+						titles.push(title);
+						return allowed;
+					},
+				}),
+				mode: "rpc",
+			});
+			let rules = "";
+			let skill = "";
+			let push = "";
+			harness.setResponses([
+				fauxAssistantMessage(
+					fauxToolCall("agent", { subagent_type: "worker", description: "Release", prompt: "Do the release" }),
+				),
+				(context) => {
+					rules = systemPrompt(context);
+					return fauxAssistantMessage(fauxToolCall("skill", { skill: "deploy" }));
+				},
+				(context) => {
+					skill = lastMessageText(context);
+					return fauxAssistantMessage(fauxToolCall("bash", { command: "git push" }));
+				},
+				(context) => {
+					push = lastMessageText(context);
+					return fauxAssistantMessage("Reported.");
+				},
+				fauxAssistantMessage("Done."),
+			]);
+
+			await harness.session.prompt("Do the release");
+
+			expect(rules).toContain("You may push.");
+			expect(skill).toContain("You may push.");
+			expect(titles).toHaveLength(1);
+			expect(titles[0]).toMatch(/^\[worker\] /);
+			expect(push.includes("the developer declined this external operation")).toBe(!allowed);
+			expect(existsSync(join(harness.tempDir, "pushed.txt"))).toBe(allowed);
+		});
+
+		it.each([
+			["there is none", []],
+			["only the user can start it", ["disable-model-invocation: true\n"]],
+		])("leaves the skill tool out when %s", async (_case, skills) => {
+			const harness = await setup(
+				{ scout: definition("scout", "Read, Skill", "You are scout.") },
+				{},
+				{ skills: skills.map((frontmatter) => writeSkill("deploy", frontmatter)) },
+			);
+
+			const [request] = await firstRequests(harness, ["scout"]);
+
+			expect(toolNames(request)).toEqual(["read"]);
+			expect(systemPrompt(request)).not.toContain("<skills>");
+			expect(systemPrompt(request)).not.toContain("not available here");
+		});
+
+		it("gives the skill tool to a definition without tools, not to one that leaves Skill out", async () => {
+			const harness = await setup(
+				{
+					unlisted: definition("unlisted", "", "You are unlisted."),
+					listed: definition("listed", "Read, Bash", "You are listed."),
+					denied: definition("denied", "\ndisallowedTools: Skill", "You are denied."),
+				},
+				{},
+				{ skills: [writeSkill("review")] },
+			);
+
+			const requests = await firstRequests(harness, ["unlisted", "listed", "denied"]);
+
+			const defaults = ["bash", "edit", "find", "grep", "ls", "read"];
+			expect(requests.map(toolNames)).toEqual([
+				[...defaults, "skill", "write"],
+				["bash", "read"],
+				[...defaults, "write"],
+			]);
+			expect(requests.map((request) => systemPrompt(request).includes("<skills>"))).toEqual([true, false, false]);
+		});
+	});
+
+	// The faux provider counts the first prompt of a session twice, at 4 characters per token.
+	it.each([
+		["ends normally between 400,000 and 800,000 tokens", 1_200_000, "completed", 400_000, 800_000],
+		["stops above 800,000 tokens", 2_000_000, "over-budget", 800_000, 1_200_000],
+	])("by default, a subagent %s", async (_case, characters, status, above, below) => {
+		const harness = await setup({ scout: definition("scout", "Read", "x".repeat(characters)) });
+		await harness.session.bindExtensions({});
+		harness.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("agent", { subagent_type: "scout", description: "Find", prompt: "Find it" }),
+			),
+			fauxAssistantMessage("Found."),
+			fauxAssistantMessage("Done."),
+		]);
+
+		await harness.session.prompt("Find it");
+
+		const result = getToolResult(harness, "agent");
+		const { tokens } = result.details as { tokens: number };
+		expect(tokens).toBeGreaterThan(above);
+		expect(tokens).toBeLessThan(below);
+		expect(result.details).toMatchObject({ status });
+		expect(result.isError).toBe(status !== "completed");
+		if (status === "over-budget") expect(JSON.stringify(result.content)).toContain("scout stopped (over-budget).");
 	});
 });
 

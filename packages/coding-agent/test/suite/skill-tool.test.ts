@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTool } from "@relay-harness/agent-core";
@@ -175,6 +175,48 @@ report.pdf`,
 			expect(getMessageText(result)).toBe('Skill "x" can only be started by the user, with /skill:x.');
 		});
 
+		it.each<[string, (path: string) => void]>([
+			["text without frontmatter", (path) => writeFileSync(path, "Secret text\n")],
+			[
+				"a link to another file",
+				(path) => {
+					const target = join(root, "secret.txt");
+					writeFileSync(target, "Secret text\n");
+					rmSync(path);
+					symlinkSync(target, path);
+				},
+			],
+			[
+				"a skill of another name",
+				(path) => writeFileSync(path, "---\nname: y\ndescription: Y.\n---\nSecret text\n"),
+			],
+			// Without a `name`, the skill has its folder's.
+			["a skill named after its folder", (path) => writeFileSync(path, "---\ndescription: X.\n---\nSecret text\n")],
+			["a file without a description", (path) => writeFileSync(path, "---\nname: x\n---\nSecret text\n")],
+			[
+				"a file with a blank description",
+				(path) => writeFileSync(path, '---\nname: x\ndescription: " "\n---\nSecret text\n'),
+			],
+			[
+				"a file with a description that is not text",
+				(path) => writeFileSync(path, "---\nname: x\ndescription: 5\n---\nSecret text\n"),
+			],
+			[
+				"a user-only skill of another name",
+				(path) =>
+					writeFileSync(path, "---\nname: y\ndescription: Y.\ndisable-model-invocation: true\n---\nSecret text\n"),
+			],
+		])("refuses a skill whose file became %s", async (_case, replace) => {
+			const skill = writeSkill("folder", "x", "X");
+			const harness = await setup([skill]);
+			replace(skill.filePath);
+			const result = await callSkill(harness, { skill: "x" });
+			expect(result.isError).toBe(true);
+			expect(getMessageText(result)).toBe(
+				`Skill "x" could not be read: ${skill.filePath}: it no longer declares this skill.`,
+			);
+		});
+
 		it("reports a file that is gone", async () => {
 			const skill = writeSkill("x", "x", "X");
 			rmSync(skill.filePath);
@@ -194,6 +236,16 @@ report.pdf`,
 				`Skill "x" could not be read: ${skill.filePath}: Nested mappings are not allowed in compact mappings at line 1, column 7.`,
 			);
 		});
+	});
+
+	it("loads a skill that has its name from its folder", async () => {
+		const dir = join(root, "pdf-tools");
+		mkdirSync(dir);
+		writeFileSync(join(dir, "SKILL.md"), "---\ndescription: Use for PDF files.\n---\n\n# PDF tools\n");
+		const { skills } = loadSkillsFromDir({ dir, source: "test" });
+		const result = await callSkill(await setup(skills), { skill: "pdf-tools" });
+		expect(result.isError).toBe(false);
+		expect(getMessageText(result)).toContain("\n\n# PDF tools\n</skill>");
 	});
 
 	it("loads a skill that a before_agent_start handler adds", async () => {

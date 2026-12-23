@@ -10,7 +10,7 @@ import { readFile } from "node:fs/promises";
 import { Text } from "@relay-harness/tui";
 import { Type } from "typebox";
 import { defineTool } from "../../core/extensions/types.ts";
-import { renderSkillBlock, type SkillFrontmatter } from "../../core/skills.ts";
+import { declaredSkillName, renderSkillBlock, type SkillFrontmatter } from "../../core/skills.ts";
 import { formatSkillLabel, readRenderers } from "../../core/tools/renderers/read.ts";
 import { truncateHead } from "../../core/tools/truncate.ts";
 import { keyText } from "../../modes/interactive/components/keybinding-hints.ts";
@@ -46,17 +46,26 @@ export function skillTool() {
 			const userOnly = textResult(`Skill "${name}" can only be started by the user, with /skill:${name}.`, true);
 			if (skill.disableModelInvocation) return userOnly;
 
+			const unreadable = (reason: string) =>
+				textResult(`Skill "${name}" could not be read: ${skill.filePath}: ${reason}.`, true);
+
 			let body: string;
 			try {
-				const parsed = parseFrontmatter<SkillFrontmatter>(await readFile(skill.filePath, "utf-8"));
-				// The file may have become user-only after the skill was loaded.
-				if (parsed.frontmatter["disable-model-invocation"] === true) return userOnly;
-				body = parsed.body.trim();
+				const { frontmatter, body: instructions } = parseFrontmatter<SkillFrontmatter>(
+					await readFile(skill.filePath, "utf-8"),
+				);
+				// After the skill was loaded, the file may have been replaced, or have become user-only.
+				const { description } = frontmatter;
+				const described = typeof description === "string" && description.trim() !== "";
+				if (!described || declaredSkillName(skill.filePath, frontmatter) !== name) {
+					return unreadable("it no longer declares this skill");
+				}
+				if (frontmatter["disable-model-invocation"] === true) return userOnly;
+				body = instructions.trim();
 			} catch (error) {
 				// A YAML message goes on with the source after its first line, which ends with a colon.
 				const message = error instanceof Error ? error.message : String(error);
-				const reason = message.split("\n", 1)[0].replace(/:$/, "");
-				return textResult(`Skill "${name}" could not be read: ${skill.filePath}: ${reason}.`, true);
+				return unreadable(message.split("\n", 1)[0].replace(/:$/, ""));
 			}
 
 			const { content, truncated } = truncateHead(body);

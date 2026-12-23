@@ -102,7 +102,7 @@ Changes apply to sessions created afterwards. See [Harness Core](harness-core.md
 |---|---|---|---|
 | `subagents.maxDepth` | number | `3` | Sessions in one delegation chain, the developer's included. |
 | `subagents.maxConcurrency` | number | `4` | Subagents running at once. |
-| `subagents.maxTokens` | number | `400000` | Tokens one subagent may spend before it is stopped. |
+| `subagents.maxTokens` | number | `800000` | Tokens one subagent may spend before it is stopped. |
 | `subagents.timeoutMs` | number | `1200000` | Milliseconds one subagent may run before it is stopped. |
 
 See [Subagents](subagents.md).

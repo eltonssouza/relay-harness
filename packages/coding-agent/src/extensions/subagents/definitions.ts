@@ -36,13 +36,23 @@ const TOOL_NAMES: ReadonlyMap<string, string> = new Map([
 	["bash", "bash"],
 	["edit", "edit"],
 	["write", "write"],
+	["skill", "skill"],
 	["agent", "agent"],
 	["task", "agent"],
 	...[...UNAVAILABLE_TOOLS].map((name): [string, string] => [name.toLowerCase(), name]),
 ]);
 
 /** Tools of a definition that lists none: Claude Code gives such an agent every tool. */
-export const DEFAULT_SUBAGENT_TOOLS: readonly string[] = ["read", "grep", "find", "ls", "bash", "edit", "write"];
+export const DEFAULT_SUBAGENT_TOOLS: readonly string[] = [
+	"read",
+	"grep",
+	"find",
+	"ls",
+	"bash",
+	"edit",
+	"write",
+	"skill",
+];
 
 /** Claude Code's model aliases, as capability tiers. */
 const MODEL_TIERS: Readonly<Record<string, CapabilityTier>> = { haiku: "fast", sonnet: "balanced", opus: "strong" };

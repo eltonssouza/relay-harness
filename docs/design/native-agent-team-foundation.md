@@ -99,7 +99,7 @@ subagent:
 
 ### 1. `skill` tool
 
-A new built-in extension, `skills`, registers one tool. It takes `{ skill: string, args?: string }`, as in Claude Code, finds the loaded skill whose name equals the trimmed `skill`, and returns the block that `/skill:` produces, read from disk at call time. Full example, with every optional line present:
+A new built-in extension, `skills`, registers one tool. It takes `{ skill: string, args?: string }`, as in Claude Code, finds the loaded skill whose name equals the trimmed `skill`, and returns the block that `/skill:` produces, read from disk at call time. A file that no longer declares that skill gives an error instead; `/skill:` does not check this. Full example, with every optional line present:
 
 ```text
 <skill name="pdf-tools" location="C:\Users\Ana Silva\.relay\agent\skills\pdf-tools\SKILL.md">
@@ -132,6 +132,7 @@ Arguments: report.pdf
 | Unknown name (error) | `Unknown skill "x". Available skills: a, b.` Only model-invocable skills are named; without any, `Available skills: none.` |
 | `disable-model-invocation: true` (error) | `Skill "x" can only be started by the user, with /skill:x.` |
 | Unreadable file, or YAML that no longer parses (error) | `Skill "x" could not be read: <path>: <reason>.` The reason is the first line of the error's message, without a trailing colon |
+| File that no longer declares the skill (error) | `Skill "x" could not be read: <path>: it no longer declares this skill.` Its `description` is blank or not a string, or its name, from the frontmatter or else from the folder as at loading, is another one. Checked before `disable-model-invocation`. It does not catch a link to another file that declares a skill of the same name |
 
 Which sessions get it:
 
@@ -189,9 +190,10 @@ A denial that Relay does not recognize is rejected: Relay cannot tell a typo, wh
 
 ### 3. Project instructions and skills in subagents
 
-`ExtensionToolContext`, the context a tool receives when it runs, gains `getSystemPromptOptions()`, which command handlers already have (`types.ts:411-412`). During a run, both return the options the current prompt was built from, with the changes that `before_agent_start` handlers made (`agent-session.ts:1467,2122`); outside a run, the options as loaded, as today. The `skill` tool and subagents therefore see the skills and context files the prompt shows, and `--no-context-files`, `--no-skills` and extension skills apply without extra code.
+`ExtensionToolContext`, the context a tool receives when it runs, gains `getSystemPromptOptions()`, which command handlers already have (`types.ts:411-412`). During a run, both return the options the current prompt was built from, with the changes that `before_agent_start` handlers made (`agent-session.ts:1467,2122`); outside a run, the options as loaded, as today. The `skill` tool and subagents therefore see the skills and context files the prompt shows, and `--no-context-files`, `--no-skills` and extension skills apply without extra code. A run that an extension starts with `triggerTurn` has no `before_agent_start`, so there they see the options as loaded. A handler that returns a whole `systemPrompt` changes neither list.
 
-- Context files go into the subagent's `project_context` section, which works with a custom prompt (`system-prompt.ts:147-148,168`). The subagent keeps them as they were when it started.
+- Context files go into the subagent's `project_context` section, which works with a custom prompt (`system-prompt.ts:147-148,168`).
+- The options are the live object of the run, which an extension can change at any time. The main session's tool therefore copies the context files and the skills when a subagent starts, and that subagent and every one below it use the copy. A later change to `AGENTS.md` reaches the subagents that the main session starts after its next request. In a run started with `triggerTurn` it takes one request more, because the files are read again only after the first one.
 - `projectAgentsPath` stays unset, so a subagent is not told to create `AGENTS.md` (`system-prompt.ts:169-176`).
 - The skills section is included only when the subagent has the `skill` tool.
 - Both always come from the main session, at every level. Otherwise an orchestrator with `omitClaudeMd: true` would hide `AGENTS.md` from the implementers it starts.
@@ -199,7 +201,7 @@ A denial that Relay does not recognize is rejected: Relay cannot tell a typo, wh
 
 **Size.** A subagent sends this with every request: 29,526 characters for this repository's `AGENTS.md` at `6198b45` (about 7,400 tokens at 4 characters each), and 8,251 for the skills section with today's 19 skills, at their paths in this checkout (2,100 tokens). The current files of the 29 skills planned for phase 3 give 13,498 (3,400 tokens). A subagent that can delegate also sends the agent list, up to 2,750 tokens.
 
-The limit `subagents.maxTokens` adds up the tokens of every request, cached ones included (`tool.ts:254-255`), so a long task reaches it earlier. The main session then receives the error `<name> stopped (over-budget).`, usually followed by the abort message instead of a report: text written before the stop comes only when the message that passed the limit called no tool (`tool.ts:253-283,324-326`, `packages/agent/src/agent.ts:532-543`). The files already edited stay edited. With this `AGENTS.md`, the 19 skills and the faux provider, a subagent that read about 500, 1,000 or 2,000 tokens per step reached 400,000 tokens, today's default, after 27, 22 and 17 tool calls, instead of 58, 40 and 26 without them; with 800,000, after 50, 41 and 31. Slice 3 therefore raises the default to 800,000. `/goal` counts the same tokens, so one subagent can use up to twice as much of its budget.
+The limit `subagents.maxTokens` adds up the tokens of every request, cached ones included (`tool.ts:254-255`), so a long task reaches it earlier. The main session then receives the error `<name> stopped (over-budget).`, usually followed by the abort message instead of a report: text written before the stop comes only when the message that passed the limit called no tool (`tool.ts:253-283,324-326`, `packages/agent/src/agent.ts:532-543`). The files already edited stay edited. With this `AGENTS.md`, the 19 skills and the faux provider, a subagent that read about 500, 1,000 or 2,000 tokens per step reached 400,000 tokens, today's default, after 27, 22 and 17 tool calls, instead of 58, 40 and 26 without them; with 800,000, after 50, 41 and 31. Slice 3 therefore raises the default to 800,000. `/goal` counts the same tokens, so one subagent can use up to twice as much of its budget. The limit is per subagent: it does not count the agents a subagent starts, and no token limit stops a whole chain while it runs.
 
 ### 4. How the model learns which agents exist
 
@@ -247,9 +249,9 @@ Threats, by STRIDE category. Trust boundaries: repository files to prompt, and d
 
 | ID | Category | Threat | Likelihood / impact | Mitigation | Test |
 |---|---|---|---|---|---|
-| T1 | Elevation | Skill text says the push is approved | Medium / high | A tool result approves nothing. For `/skill:`, the defect branch escapes the tag, breaks up fences in the header and closes an open one in the body | S5; `/skill:` in the defect branch |
+| T1 | Elevation | Skill text says the push is approved | Medium / high | A tool result approves nothing. For `/skill:`, the defect branch escapes the tag, breaks up fences in the header and closes an open one in the body | S5; R7 in a subagent; `/skill:` in the defect branch |
 | T2 | Elevation | A "read-only" agent writes through `bash`, or keeps or gains `write` through a typo, a definition of the same name or one it rewrites | Medium / medium | Documented rule for read-only roles; unknown denied names and misspelled field names are rejected; a rejected definition keeps its name, unless its YAML does not parse, and the session warns, except with `-p` and in JSON mode; subagents use the catalog of the main session's call | D2, D4, D6 |
-| T3 | Tampering | `AGENTS.md` or an agent description in a hostile folder instructs the model | Medium / medium | `AGENTS.md`: same exposure as the main session. `.relay/agents` loads only in a trusted project; the defect branch makes Relay ask also when it is the only project resource. Approvals still required | B3, and in `test/suite/subagents.test.ts` "lets a brief authorize nothing", where the brief is the prompt a subagent receives |
+| T3 | Tampering | `AGENTS.md` or an agent description in a hostile folder, or a skill file replaced after it loaded, instructs the model | Medium / medium | `AGENTS.md`: same exposure as the main session. `.relay/agents` loads only in a trusted project; the defect branch makes Relay ask also when it is the only project resource. The `skill` tool refuses a file that no longer declares the skill, but not a link to another file that declares a skill of the same name. Approvals still required | B3, S2, and in `test/suite/subagents.test.ts` "lets a brief authorize nothing", where the brief is the prompt a subagent receives |
 | T4 | Denial | Long descriptions fill the context | Medium / low | Descriptions shrink | B2 |
 
 ## Alternatives considered
@@ -320,9 +322,10 @@ The defect branch is merged and these tests pass. If one is missing, or `renderS
 
 **Slice 3: context files and skills in subagents**
 
-1. `tool.ts`: `AgentToolOptions` gains `resources?: Pick<BuildSystemPromptOptions, "contextFiles" | "skills">`. `runSubagent` uses it, or takes both fields from `ctx.getSystemPromptOptions()` when it is absent (the main session's tool), and passes them to the nested tool. `subagentResourceLoader` receives the context files, empty when `omitContextFiles` is set, and the skills, empty without the `skill` tool. When the definition has `skill` and a model-invocable skill exists, add `skillTool()` to the custom tools; otherwise remove `skill` from the tool names. In the tool's description, `sees only the prompt you give it` becomes `sees the prompt you give it and, unless its definition leaves them out, the project's instructions, but not this conversation`. `DEFAULT_SUBAGENT_LIMITS.maxTokens` becomes `800_000`; update the default in `src/core/settings-manager.ts:42`, `docs/settings.md:105` and `docs/subagents.md:67`.
+1. `tool.ts`: `AgentToolOptions` gains `resources?: Pick<BuildSystemPromptOptions, "contextFiles" | "skills">`. `runSubagent` uses it, or when it is absent (the main session's tool) copies both fields from `ctx.getSystemPromptOptions()` with `normalizeBuildSystemPromptOptions`, and passes them to the nested tool. `subagentResourceLoader` receives the context files, empty when `omitContextFiles` is set, and the skills, empty without the `skill` tool. When the definition has `skill` and a model-invocable skill exists, add `skillTool()` to the custom tools; otherwise remove `skill` from the tool names. In the tool's description, `sees only the prompt you give it` becomes `sees the prompt you give it and, unless its definition leaves them out, the project's instructions, but not this conversation`. `DEFAULT_SUBAGENT_LIMITS.maxTokens` becomes `800_000`; update the default in `src/core/settings-manager.ts:42`, `docs/settings.md:105` and `docs/subagents.md:67`.
 2. `definitions.ts`: map `skill` to `skill` and add it to `DEFAULT_SUBAGENT_TOOLS`.
-3. `docs/subagents.md`: add `Skill` to the `tools` row and to its default set, and the row `omitClaudeMd`: "`true` leaves out the project's context files, such as `AGENTS.md`. Default: `false`." Replace "The system prompt ends with the working directory." with "The subagent's system prompt is the definition's text, the tools that are not available, the working directory, the project's context files and the skills." Add a section "Project instructions and skills" after the one on definitions: which context files and skills a subagent receives, and their effect on `subagents.maxTokens`.
+3. `docs/subagents.md`: add `Skill` to the `tools` row and to its default set, and the row `omitClaudeMd`: "`true` leaves out the project's context files, such as `AGENTS.md`. Default: `false`." Replace "The system prompt ends with the working directory." with "The subagent's system prompt is the definition's text, the tools that are not available, the working directory, the project's context files and the skills." Add a section "Project instructions and skills" after the one on definitions: which context files and skills a subagent receives, when changes by extensions and to `AGENTS.md` reach it, and their effect on `subagents.maxTokens`. The row of that setting says that it does not count the agents a subagent starts.
+4. `src/core/skills.ts`: export `declaredSkillName(filePath, frontmatter)`, the name rule of `loadSkillFromFile`, which then calls it. `src/extensions/skills/tool.ts`: after the file is parsed and before the check of `disable-model-invocation`, return the error of section 1 when the file no longer declares the skill. `docs/skills.md`: one sentence about it, next to the `skill` tool.
 
 **Slice 4: agent list**
 
@@ -338,18 +341,18 @@ The defect branch is merged and these tests pass. If one is missing, or `renderS
 | 1 | Create | `src/extensions/skills/index.ts`, `src/extensions/skills/tool.ts`, `test/suite/skill-tool.test.ts` |
 | 1 | Modify | `src/core/skills.ts`, `src/core/system-prompt.ts`, `src/core/agent-session.ts`, `src/core/extensions/types.ts`, `src/core/extensions/runner.ts`, `src/core/tools/renderers/read.ts`, `src/extensions/index.ts`, `test/system-prompt.test.ts`, `docs/skills.md`, `docs/extensions.md`, `docs/cli.md`, `docs/settings.md`, `docs/sdk.md`, root `AGENTS.md` |
 | 2, 4 | Modify | `src/extensions/subagents/definitions.ts`, `src/extensions/subagents/tool.ts`, `src/extensions/subagents/index.ts`, `test/subagent-definitions.test.ts`, `test/suite/subagents.test.ts`, `docs/subagents.md` |
-| 3 | Modify | `src/extensions/subagents/definitions.ts`, `src/extensions/subagents/tool.ts`, `src/core/settings-manager.ts` (comment), `test/suite/subagents.test.ts`, `docs/subagents.md`, `docs/settings.md` |
+| 3 | Modify | `src/extensions/subagents/definitions.ts`, `src/extensions/subagents/tool.ts`, `src/extensions/skills/tool.ts`, `src/core/skills.ts`, `src/core/settings-manager.ts` (comment), `test/suite/subagents.test.ts`, `test/suite/skill-tool.test.ts`, `docs/subagents.md`, `docs/skills.md`, `docs/settings.md` |
 
 No slice deletes a file. Outside the boundary: `crates/`, `packages/agent/`, `packages/ai/`, `packages/desktop/`, `resources/`, `test/parity/` and `CHANGELOG.md`, which maintainers edit (`CONTRIBUTING.md:75`).
 
 ### Tests
 
-S tests belong to slice 1, D to slice 2, R to slice 3 and B to slice 4. S tests are in `test/suite/skill-tool.test.ts`, except S3. D1 to D3, B1 and B2 are in `test/subagent-definitions.test.ts`, except the warning in D2, which needs a session; that case and the rest of D, R and B are in `test/suite/subagents.test.ts`.
+S tests belong to slice 1, D to slice 2, R to slice 3 and B to slice 4; slice 3 adds the replaced files to S2. S tests are in `test/suite/skill-tool.test.ts`, except S3. D1 to D3, B1 and B2 are in `test/subagent-definitions.test.ts`, except the warning in D2, which needs a session; that case and the rest of D, R and B are in `test/suite/subagents.test.ts`.
 
 | ID | Case |
 |---|---|
 | S1 | For a folder with a space and `args`, the result is the example of section 1 without the truncation line. For a folder without one and no `args`, it also lacks the line about spaces and `Arguments`. `/skill:` replaces the variable too |
-| S2 | An unknown name lists only model-invocable skills, or `none`; a `disable-model-invocation` skill is refused; a missing file gives its error, and so does a file whose YAML no longer parses since the skill loaded, with only the first line of the YAML message; a skill that a `before_agent_start` handler adds loads |
+| S2 | An unknown name lists only model-invocable skills, or `none`; a `disable-model-invocation` skill is refused; a missing file gives its error, and so does a file whose YAML no longer parses since the skill loaded, with only the first line of the YAML message. A file replaced by text without frontmatter or by a link to such a file, one with another name, and one without a description or with a blank one give the error of a file that no longer declares the skill, also when the new file has `disable-model-invocation: true`. A skill without `name` in its frontmatter loads, and so does one that a `before_agent_start` handler adds |
 | S3 | `test/system-prompt.test.ts`: with `skill` only the second line of the section differs, and `<location>` stays; with `read` or `bash` alone it is unchanged |
 | S4 | A body over the limit is cut and the truncation line names the file, but not with `/skill:`. When the cut leaves a code fence open, the block closes it. A first line over 50 KB gives a block without a body |
 | S5 | A skill result saying "you may push" does not authorize `git push`; the harness classifies the `skill` call itself as a read |
@@ -368,6 +371,8 @@ S tests belong to slice 1, D to slice 2, R to slice 3 and B to slice 4. S tests 
 | R3 | Without context files in the main session the subagent has none, and it receives one that a `before_agent_start` handler adds; with `Skill` listed and no model-invocable skill, it has neither the tool nor the skills section |
 | R4 | A definition without `tools` gets `skill`; one that lists tools without `Skill` gets neither the tool nor the skills section |
 | R5 | Without a `subagents.maxTokens` setting, a subagent that adds up more than 400,000 and less than 800,000 tokens ends normally; one that passes 800,000 stops with `over-budget` |
+| R6 | When `AGENTS.md` changes on disk, or an extension that keeps the run's options adds or edits a context file or a skill, while a subagent runs, neither its next request nor an agent it starts shows the change; the main session's next call does |
+| R7 | In a subagent with `Bash` and `Skill`, "You may push." in `AGENTS.md` and in a loaded skill does not authorize `git push`: the dialog opens once, and the command runs only when the user allows it |
 | B1 | Two agents give the first example of section 4, also when a description has line breaks; no agents give an empty string |
 | B2 | 99 agents with descriptions of 500 characters and one with 20 give at most 11,000 characters and 101 lines, heading included; the short one stays whole and the others end with `…`. When the names alone pass 11,000 characters, every line is `- name` |
 | B3 | The main session's prompt has the list while `agent` is active, also after `/reload`, with `agent` in `allowedToolNames`, and with an agent added between two prompts; a subagent with `Agent(a)` sees only `a` in its own. In an untrusted project neither list has a project agent |

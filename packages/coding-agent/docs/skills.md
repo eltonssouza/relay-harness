@@ -52,6 +52,8 @@ Arguments after `/skill:name` are appended to the loaded instructions as a user 
 
 In `SKILL.md`, `${CLAUDE_SKILL_DIR}` stands for the skill's directory, for example in `node "${CLAUDE_SKILL_DIR}/scripts/extract.mjs"`. The `skill` tool and `/skill:name` replace it with the path, written with forward slashes. It is not replaced in the other files of the skill, or when the model reads `SKILL.md` itself.
 
+The `skill` tool reads `SKILL.md` at each call. When the file no longer has a description, or declares another name, the tool returns an error instead of its text. A skill that an extension adds must therefore point to a file that declares the same name and has a description.
+
 The `skill` tool comes from a built-in extension. Another [extension](extensions.md) that registers a tool named `skill` replaces it.
 
 Set `disable-model-invocation: true` in frontmatter when a skill should be available only through its explicit command. The `enableSkillCommands` [setting](settings.md) controls whether skill commands appear in interactive command discovery; manually entered `/skill:name` commands still work.
