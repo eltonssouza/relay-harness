@@ -14,7 +14,7 @@ use serde_json::{json, Map, Value};
 
 use crate::js::number;
 use crate::paths::{dirname, home_dir, is_absolute_path, relative, resolve_to_cwd};
-use crate::process::{run, LineHandler, RunError};
+use crate::process::{run, Finished, LineHandler, RunError};
 use crate::tools_manager::{ensure_tool, ToolDownloads};
 use crate::truncate::{format_size, truncate_head, TruncationOptions, DEFAULT_MAX_BYTES};
 
@@ -57,6 +57,21 @@ pub fn relativize_find_result_path(result: &str, search_path: &str, windows: boo
         format!("{posix}/")
     } else {
         posix
+    }
+}
+
+/// The pattern to pass to fd with --full-path on Windows. Up to 10.5.0 fd matches a glob against
+/// paths with backslashes, so each slash becomes a class of both separators. From 10.5.1 it matches
+/// against slashes (sharkdp/fd#2067), and that class no longer lets ** cross directories.
+pub fn windows_full_path_pattern(pattern: &str, fd_version_output: &str) -> String {
+    let version: Option<Vec<u64>> = fd_version_output
+        .split_whitespace()
+        .nth(1)
+        .and_then(|version| version.split('.').map(|part| part.parse().ok()).collect());
+    if version.is_some_and(|version| version < vec![10, 5, 1]) {
+        pattern.replace('/', "[/\\\\]")
+    } else {
+        pattern.to_string()
     }
 }
 
@@ -106,6 +121,19 @@ fn inside_git_repository(path: &str, windows: bool) -> bool {
     }
 }
 
+/// Runs fd and collects its output lines; the error is the message the model receives.
+async fn run_fd(
+    fd: &str,
+    args: &[String],
+    signal: &AbortSignal,
+) -> Result<Finished<Lines>, String> {
+    match run(fd, args, signal, Lines(Vec::new())).await {
+        Ok(finished) => Ok(finished),
+        Err(RunError::Aborted) => Err("Operation aborted".into()),
+        Err(RunError::Spawn(error)) => Err(format!("Failed to run fd: {error}")),
+    }
+}
+
 impl FindTool {
     pub fn new(cwd: impl Into<String>) -> Self {
         FindTool {
@@ -151,18 +179,15 @@ impl FindTool {
                 effective = format!("**/{pattern}");
             }
             if windows {
-                effective = effective.replace('/', "[/\\\\]");
+                let version = run_fd(&fd, &["--version".into()], signal).await?;
+                effective = windows_full_path_pattern(&effective, &version.handler.0.join("\n"));
             }
         }
         args.push("--".into());
         args.push(effective);
         args.push(search_path.clone());
 
-        let finished = match run(&fd, &args, signal, Lines(Vec::new())).await {
-            Ok(finished) => finished,
-            Err(RunError::Aborted) => return Err("Operation aborted".into()),
-            Err(RunError::Spawn(error)) => return Err(format!("Failed to run fd: {error}")),
-        };
+        let finished = run_fd(&fd, &args, signal).await?;
         let lines = finished.handler.0;
         let output = lines.join("\n");
         if finished.code != Some(0) && output.is_empty() {
