@@ -5,8 +5,10 @@
  * trust, and `resolveProjectTrusted` with scripted answers to the trust prompt. The options for the
  * file system's root are recorded with the root as `<fs-root>`.
  *
- * The temporary directory becomes `<root>`, with `/` after it. `HOME` is a folder of the tree
- * while recording, so the user's own `~/.agents/skills` is a known path.
+ * The tree's directory becomes `<root>`, with `/` after it. `HOME` is a folder of the tree while
+ * recording, so the user's own `~/.agents/skills` is a known path. On Windows the tree is at the
+ * root of the temporary directory's drive: the temporary directory is inside the user's profile
+ * there, and the `.agents/skills` of the profile would count as a project resource above the tree.
  */
 
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -96,7 +98,9 @@ const STORE_SCRIPT: StoreStep[] = [
 	{ op: "getEntry", cwd: "work/a/b/c" },
 	{ op: "getEntry", cwd: "work/zz" },
 	{ op: "file" },
-	{ op: "writeFile", content: '{"/z": true, "/a": null}' },
+	// The store sorts by the real paths, so the keys sort before the tree wherever it is: `/0` comes
+	// before `/tmp`, `/var`, `/home` and `C:`.
+	{ op: "writeFile", content: '{"/0/z": true, "/0/a": null}' },
 	{ op: "set", cwd: "work/plain", decision: true },
 	{ op: "file" },
 	{ op: "writeEntries", entries: { "work/plain": null, work: true } },
@@ -152,7 +156,8 @@ function makeTree(root: string): void {
 }
 
 export async function trustJson(): Promise<string> {
-	const root = mkdtempSync(join(tmpdir(), "relay-trust-"));
+	const parent = process.platform === "win32" ? parse(tmpdir()).root : tmpdir();
+	const root = mkdtempSync(join(parent, "relay-trust-"));
 	const savedHome = process.env.HOME;
 	process.env.HOME = join(root, "home");
 	try {

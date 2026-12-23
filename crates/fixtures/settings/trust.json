@@ -126,7 +126,7 @@
 		{
 			"step": {
 				"op": "writeFile",
-				"content": "{\"/z\": true, \"/a\": null}"
+				"content": "{\"/0/z\": true, \"/0/a\": null}"
 			},
 			"result": null
 		},
@@ -142,7 +142,7 @@
 			"step": {
 				"op": "file"
 			},
-			"result": "{\n  \"/a\": null,\n  \"/z\": true,\n  \"<root>/work/plain\": true\n}\n"
+			"result": "{\n  \"/0/a\": null,\n  \"/0/z\": true,\n  \"<root>/work/plain\": true\n}\n"
 		},
 		{
 			"step": {
