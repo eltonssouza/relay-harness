@@ -12,7 +12,9 @@ import { Text } from "@relay-harness/tui";
 import { getReadmePath } from "../../../config.ts";
 import { keyHint, keyText } from "../../../modes/interactive/components/keybinding-hints.ts";
 import { getLanguageFromPath, highlightCode, type Theme } from "../../../modes/interactive/theme/theme.ts";
+import { stripAnsi } from "../../../utils/ansi.ts";
 import { formatPathRelativeToCwdOrAbsolute } from "../../../utils/paths.ts";
+import { sanitizeBinaryOutput } from "../../../utils/shell.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../../extensions/types.ts";
 import { resolveToCwd } from "../path-utils.ts";
 import type { ReadToolDetails } from "../read.ts";
@@ -86,6 +88,15 @@ function getCompactReadClassification(
 
 	return undefined;
 }
+/**
+ * The `[skill] <name>` part of the line that shows a loaded skill. The name comes from the model, so it
+ * is shown without control sequences and on one line.
+ */
+export function formatSkillLabel(name: string, theme: Theme): string {
+	// The helpers keep tabs, line breaks and the C1 controls, which some terminals act on.
+	const plainName = sanitizeBinaryOutput(stripAnsi(name)).replace(/[\t\n\r\x7f-\x9f\u2028\u2029]+/g, " ");
+	return theme.fg("customMessageLabel", `\x1b[1m[skill]\x1b[22m `) + theme.fg("customMessageText", plainName);
+}
 function formatCompactReadCall(
 	classification: CompactReadClassification,
 	args: ReadRenderArgs | undefined,
@@ -93,12 +104,7 @@ function formatCompactReadCall(
 ): string {
 	const expandHint = theme.fg("dim", ` (${keyText("app.tools.expand")} to expand)`);
 	if (classification.kind === "skill") {
-		return (
-			theme.fg("customMessageLabel", `\x1b[1m[skill]\x1b[22m `) +
-			theme.fg("customMessageText", classification.label) +
-			formatReadLineRange(args, theme) +
-			expandHint
-		);
+		return formatSkillLabel(classification.label, theme) + formatReadLineRange(args, theme) + expandHint;
 	}
 
 	return (

@@ -148,6 +148,37 @@ describe("AgentSession harness core", () => {
 		expect(getMessageText(getToolResult(harness, "bash"))).toContain("the developer declined");
 	});
 
+	it("closes the authorization dialog when the run is aborted, and grants nothing", async () => {
+		const { harness, calls } = await create();
+		let asked = 0;
+		await harness.session.bindExtensions({
+			mode: "tui",
+			uiContext: createTestUiContext({
+				// Like the real dialogs: only an answer or the signal ends it.
+				confirm: (_title, _message, options) =>
+					new Promise((resolve) => {
+						asked++;
+						options?.signal?.addEventListener("abort", () => resolve(false), { once: true });
+						if (asked === 1) setTimeout(() => void harness.session.abort(), 0);
+						else resolve(false);
+					}),
+			}),
+		});
+		const push = fauxAssistantMessage(fauxToolCall("bash", { command: "git push" }), { stopReason: "toolUse" });
+		harness.setResponses([push]);
+
+		await harness.session.prompt("Update the changelog entry.");
+
+		expect(getMessageText(getToolResult(harness, "bash"))).toContain("Operation aborted");
+		expect(harness.session.harnessCore.snapshot().pendingAuthorizations).toEqual([]);
+
+		// A short yes approves only what the agent asked for in chat, not the dialog the abort closed.
+		harness.setResponses([push, fauxAssistantMessage("The push was declined.")]);
+		await harness.session.prompt("ok");
+		expect(asked).toBe(2);
+		expect(calls).toEqual([]);
+	}, 10_000);
+
 	it("works as a pair: collaboration rules in the prompt, corrections restated and kept as learnings", async () => {
 		const requests: TranscriptContext[] = [];
 		const record = (text: string) => (context: TranscriptContext) => {

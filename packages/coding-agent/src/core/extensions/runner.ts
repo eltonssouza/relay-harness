@@ -988,6 +988,12 @@ export class ExtensionRunner {
 					return runner.executeToolFn(toolCallId, name, args, { ...options, signal: options.signal ?? signal });
 				},
 			},
+			getSystemPromptOptions: {
+				value: () => {
+					runner.assertActive();
+					return runner.getSystemPromptOptionsFn();
+				},
+			},
 			harnessConstraints: {
 				value: () => {
 					runner.assertActive();

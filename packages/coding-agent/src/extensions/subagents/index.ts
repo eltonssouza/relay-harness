@@ -12,7 +12,7 @@ import type { ExtensionAPI, ExtensionToolContext } from "../../core/extensions/t
 import { installedCatalogSources } from "./catalogs.ts";
 import { type AgentCatalog, type DefinitionSource, loadAgentCatalog } from "./definitions.ts";
 import { findRouterData, routeAgentTool } from "./route.ts";
-import { agentTool, DEFAULT_SUBAGENT_LIMITS, Limiter, type SubagentLimits } from "./tool.ts";
+import { agentTool, Limiter, type SubagentLimits, subagentLimits } from "./tool.ts";
 
 /** Directories that hold agent definitions, in precedence order. */
 export function definitionSources(ctx: Pick<ExtensionToolContext, "cwd" | "isProjectTrusted">): DefinitionSource[] {
@@ -42,7 +42,7 @@ export function describeCatalog(catalog: AgentCatalog): string[] {
 }
 
 export default function subagentsExtension(relay: ExtensionAPI): void {
-	const limits = (): SubagentLimits => ({ ...DEFAULT_SUBAGENT_LIMITS, ...relay.getSettings().subagents });
+	const limits = (): SubagentLimits => subagentLimits(relay.getSettings().subagents);
 	const router = () => findRouterData(installedCatalogSources(getAgentDir()));
 	relay.registerTool(
 		agentTool({

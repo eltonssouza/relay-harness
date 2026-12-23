@@ -53,6 +53,25 @@ describe("agent definitions", () => {
 		});
 	});
 
+	it("rejects a file it cannot read or parse and loads the others", () => {
+		const directory = mkdtempSync(join(tmpdir(), "relay-agents-"));
+		directories.push(directory);
+		writeFileSync(join(directory, "bad-yaml.md"), file("name: bad-yaml\ndescription: Use when: x"));
+		mkdirSync(join(directory, "folder.md"));
+		writeFileSync(join(directory, "scout.md"), file("name: scout\ndescription: Finds code"));
+
+		const catalog = loadAgentCatalog([{ directory }]);
+
+		expect(catalog.agents.map((agent) => agent.name)).toEqual(["scout"]);
+		expect(catalog.rejected).toEqual([
+			{
+				filePath: join(directory, "bad-yaml.md"),
+				reason: expect.stringMatching(/^cannot be read: Nested mappings are not allowed[^\n]*[^:\n]$/),
+			},
+			{ filePath: join(directory, "folder.md"), reason: expect.stringMatching(/^cannot be read: EISDIR/) },
+		]);
+	});
+
 	it("lets an earlier source replace a definition of the same name, and fills the placeholders", () => {
 		const root = mkdtempSync(join(tmpdir(), "relay-agents-"));
 		directories.push(root);

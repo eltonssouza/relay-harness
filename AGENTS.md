@@ -54,6 +54,7 @@
 
 ## Rust Harness Core
 
+- The port of the agent in `crates/relay-*` is stopped: no new Rust work. CI still compares it with the recorded files under `crates/`, which hold what the TypeScript code does. A change that would alter a recording needs the maintainer's decision.
 - `crates/harness-core` ports the harness core of `packages/agent/src/harness` to Rust. The toolchain is pinned by `rust-toolchain.toml`; direct crate dependencies are pinned to exact versions and `Cargo.lock` is committed and reviewed like `package-lock.json`.
 - `bash ./ci.sh` runs `cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --locked`. Run them after changing Rust code.
 - `crates/harness-wasm` compiles the engine to WebAssembly. After changing Rust code, run `npm run build:harness-wasm` and commit `packages/agent/src/harness-wasm/module.generated.ts`; `harness-wasm.test.ts` runs the committed module against the reference files below.

@@ -38,7 +38,7 @@ Relay requires a project-trust decision when it finds any of these resources fro
 
 - `.relay/settings.json`
 - `.relay/mcp.json`
-- `.relay/extensions`, `.relay/skills`, `.relay/prompts`, or `.relay/themes`
+- `.relay/extensions`, `.relay/agents`, `.relay/skills`, `.relay/prompts`, or `.relay/themes`
 - `.relay/SYSTEM.md` or `.relay/APPEND_SYSTEM.md`
 - project `.agents/skills` in the current directory or an ancestor directory
 
@@ -48,7 +48,7 @@ Granting project trust allows Relay to load:
 
 - project settings
 - project MCP servers from `.relay/mcp.json`
-- extensions, skills, prompt templates, themes, and system-prompt files under `.relay`
+- extensions, agent definitions, skills, prompt templates, themes, and system-prompt files under `.relay`
 - missing packages configured through project settings
 - project-local and project-package extensions
 

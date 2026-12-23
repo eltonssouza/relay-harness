@@ -344,6 +344,26 @@ function loadSkillFromFile(
 	};
 }
 
+/**
+ * The block `/skill:name` puts in the developer's message and the `skill` tool returns, with the skill
+ * file's `body`, where `${CLAUDE_SKILL_DIR}` becomes the skill's folder. It has forward slashes, because
+ * Git Bash treats an unquoted backslash as an escape.
+ *
+ * The harness drops the block when it reads what the developer asked for, removing ``` fences first and
+ * tagged blocks after. A `</skill>` in the text is escaped, a fence in the name or path is broken up and
+ * an open fence in the body is closed: each would hide one of the block's tags or end the block early,
+ * and the file would count as the developer's words.
+ */
+export function renderSkillBlock(skill: Pick<Skill, "name" | "filePath" | "baseDir">, body: string): string {
+	const spaces = /\s/.test(skill.baseDir) ? "\nThe skill folder contains spaces: quote it in shell commands." : "";
+	const header = `<skill name="${skill.name}" location="${skill.filePath}">\nReferences are relative to ${skill.baseDir}.${spaces}`;
+	// biome-ignore lint/suspicious/noTemplateCurlyInString: the variable is text in the skill file.
+	const instructions = body.replaceAll("${CLAUDE_SKILL_DIR}", () => toPosixPath(skill.baseDir));
+	const text = `${header.replace(/`(?=``)/g, "`\\")}\n\n${instructions}`.replaceAll("</skill>", "<\\/skill>");
+	const fences = text.match(/```/g)?.length ?? 0;
+	return `${text}${fences % 2 === 1 ? "\n```" : ""}\n</skill>`;
+}
+
 /** Re-read registered files without discovering new paths or silently accepting renamed resources. */
 export function refreshRegisteredSkills(skills: readonly Skill[]): Skill[] {
 	return skills.flatMap((registered) => {
@@ -359,8 +379,10 @@ export function refreshRegisteredSkills(skills: readonly Skill[]): Skill[] {
  *
  * Skills with disableModelInvocation=true are excluded from the prompt
  * (they can only be invoked explicitly via /skill:name commands).
+ *
+ * `loadTool` is the tool the text tells the model to load a skill with.
  */
-export function formatSkillsForPrompt(skills: Skill[], fileReadTool: "read" | "bash" = "read"): string {
+export function formatSkillsForPrompt(skills: Skill[], loadTool: "skill" | "read" | "bash" = "read"): string {
 	const visibleSkills = skills.filter((s) => !s.disableModelInvocation);
 
 	if (visibleSkills.length === 0) {
@@ -369,9 +391,11 @@ export function formatSkillsForPrompt(skills: Skill[], fileReadTool: "read" | "b
 
 	const lines = [
 		"\n\nThe following skills provide specialized instructions for specific tasks.",
-		fileReadTool === "read"
-			? "Use the read tool to load a skill's file when the task matches its description."
-			: "Use bash to load a skill's file when the task matches its description.",
+		{
+			skill: "Use the skill tool to load a skill when the task matches its description.",
+			read: "Use the read tool to load a skill's file when the task matches its description.",
+			bash: "Use bash to load a skill's file when the task matches its description.",
+		}[loadTool],
 		"When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.",
 		"Treat a skill file as a router: load the references and scripts it points to when the current step needs them, not all up front, and return to them when debugging or validating.",
 		"",
