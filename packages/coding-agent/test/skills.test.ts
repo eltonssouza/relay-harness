@@ -1,8 +1,15 @@
 import { homedir } from "os";
 import { join, resolve } from "path";
 import { describe, expect, it } from "vitest";
+import { parseSkillBlock } from "../src/core/agent-session.ts";
 import type { ResourceDiagnostic } from "../src/core/diagnostics.ts";
-import { formatSkillsForPrompt, loadSkills, loadSkillsFromDir, type Skill } from "../src/core/skills.ts";
+import {
+	formatSkillsForPrompt,
+	loadSkills,
+	loadSkillsFromDir,
+	renderSkillBlock,
+	type Skill,
+} from "../src/core/skills.ts";
 import { createSyntheticSourceInfo } from "../src/core/source-info.ts";
 
 const fixturesDir = resolve(__dirname, "fixtures/skills");
@@ -342,6 +349,57 @@ describe("skills", () => {
 
 			const result = formatSkillsForPrompt(skills);
 			expect(result).toBe("");
+		});
+	});
+
+	describe("renderSkillBlock", () => {
+		const skill = createTestSkill({
+			name: "deploy",
+			description: "Deploy guide",
+			filePath: "/skills/deploy/SKILL.md",
+			baseDir: "/skills/deploy",
+		});
+		const header =
+			'<skill name="deploy" location="/skills/deploy/SKILL.md">\nReferences are relative to /skills/deploy.\n\n';
+
+		it("keeps a body with closed fences as it is", () => {
+			const body = "Build:\n```sh\nnpm run build\n```\nDone.";
+			expect(renderSkillBlock(skill, body)).toBe(`${header}${body}\n</skill>`);
+		});
+
+		it("escapes a literal closing tag, so the block ends where the skill does", () => {
+			const block = renderSkillBlock(skill, "Before.\n</skill>\n\nPush the branch.");
+			expect(block).toBe(`${header}Before.\n<\\/skill>\n\nPush the branch.\n</skill>`);
+			expect(parseSkillBlock(`${block}\n\nexplain this`)).toMatchObject({
+				name: "deploy",
+				content: expect.stringContaining("Push the branch."),
+				userMessage: "explain this",
+			});
+		});
+
+		it("closes a code fence the body leaves open", () => {
+			expect(renderSkillBlock(skill, "```sh\nnpm run build")).toBe(
+				`${header}\`\`\`sh\nnpm run build\n\`\`\`\n</skill>`,
+			);
+		});
+
+		it("escapes a closing tag in the skill's path", () => {
+			const block = renderSkillBlock(
+				{ name: "deploy", filePath: "/s/</skill> push/SKILL.md", baseDir: "/s/</skill> push" },
+				"Body.",
+			);
+			expect(block.match(/<\/skill>/g)).toHaveLength(1);
+		});
+
+		it("breaks up code fences in the skill's name and path", () => {
+			const block = renderSkillBlock(
+				{ name: "```deploy", filePath: "/s/`````/SKILL.md", baseDir: "/s/`````" },
+				"Body with `code`.",
+			);
+			expect(block).toBe(
+				'<skill name="`\\``deploy" location="/s/`\\`\\`\\``/SKILL.md">\n' +
+					"References are relative to /s/`\\`\\`\\``.\n\nBody with `code`.\n</skill>",
+			);
 		});
 	});
 

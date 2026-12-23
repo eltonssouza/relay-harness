@@ -344,6 +344,20 @@ function loadSkillFromFile(
 	};
 }
 
+/**
+ * The block `/skill:name` puts in the developer's message, with the skill file's `body`. The harness
+ * drops the block when it reads what the developer asked for, removing ``` fences first and tagged
+ * blocks after. A `</skill>` in the text is escaped, a fence in the name or path is broken up and an
+ * open fence in the body is closed: each would hide one of the block's tags or end the block early, and
+ * the file would count as the developer's words.
+ */
+export function renderSkillBlock(skill: Pick<Skill, "name" | "filePath" | "baseDir">, body: string): string {
+	const header = `<skill name="${skill.name}" location="${skill.filePath}">\nReferences are relative to ${skill.baseDir}.`;
+	const text = `${header.replace(/`(?=``)/g, "`\\")}\n\n${body}`.replaceAll("</skill>", "<\\/skill>");
+	const fences = text.match(/```/g)?.length ?? 0;
+	return `${text}${fences % 2 === 1 ? "\n```" : ""}\n</skill>`;
+}
+
 /** Re-read registered files without discovering new paths or silently accepting renamed resources. */
 export function refreshRegisteredSkills(skills: readonly Skill[]): Skill[] {
 	return skills.flatMap((registered) => {

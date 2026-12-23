@@ -63,8 +63,10 @@ A tier resolves to the first model in the `modelTiers` setting that has credenti
 | Setting | Default | Meaning |
 |---|---|---|
 | `subagents.maxDepth` | `3` | Sessions in one delegation chain, yours included: you, an orchestrator, and a specialist. The last level does not get the `agent` tool. |
-| `subagents.maxConcurrency` | `4` | Subagents running at once. |
+| `subagents.maxConcurrency` | `4` | Subagents running at once, at every level together. A subagent does not count while any of its own subagents runs, even if it runs other tools in the same step. A fraction is rounded down, and the minimum is 1. |
 | `subagents.maxTokens` | `400000` | Tokens one subagent may spend before it is stopped. |
 | `subagents.timeoutMs` | `1200000` | Milliseconds one subagent may run before it is stopped. |
+
+For all four settings, a value that is not a number means the default.
 
 A stopped subagent returns an error result naming why (`aborted`, `over-budget`, `timed-out`, `failed`), and its changes still count as evidence. Aborting your session aborts its subagents.

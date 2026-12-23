@@ -10,6 +10,7 @@ import {
 } from "@relay-harness/ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import subagentsExtension from "../../src/extensions/subagents/index.ts";
+import { DEFAULT_SUBAGENT_LIMITS, Limiter, SubagentSlot, subagentLimits } from "../../src/extensions/subagents/tool.ts";
 import { createHarness, createTestUiContext, getToolResult, getUserTexts, type Harness } from "./harness.ts";
 
 /** general-agents' routing catalog, as the router tests use it. */
@@ -191,6 +192,128 @@ describe("subagents", () => {
 		expect(JSON.stringify(getToolResult(harness, "agent").content)).toContain("Orchestrator done.");
 	});
 
+	it.each([
+		[false, 'Unknown subagent_type "project-agent". Available agents: orchestrator.'],
+		[true, "Project agent done."],
+	])("applies the project's trust (%s) to the agents a subagent can use", async (trusted, expected) => {
+		const harness = await setup({ orchestrator: definition("orchestrator", "Agent, Read", "You route work.") });
+		harness.settingsManager.setProjectTrusted(trusted);
+		const projectAgents = join(harness.tempDir, ".relay", "agents");
+		mkdirSync(projectAgents, { recursive: true });
+		writeFileSync(join(projectAgents, "project-agent.md"), definition("project-agent", "Read", "You are project's."));
+		await harness.session.bindExtensions({});
+		let nestedResult = "";
+		harness.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("agent", { subagent_type: "orchestrator", description: "Route", prompt: "Route it" }),
+			),
+			fauxAssistantMessage(
+				fauxToolCall("agent", { subagent_type: "project-agent", description: "Work", prompt: "Do it" }),
+			),
+			...(trusted ? [fauxAssistantMessage("Project agent done.")] : []),
+			(context) => {
+				nestedResult = lastMessageText(context);
+				return fauxAssistantMessage("Orchestrator done.");
+			},
+			fauxAssistantMessage("All done."),
+		]);
+
+		await harness.session.prompt("Route the work");
+
+		expect(nestedResult).toContain(expected);
+	});
+
+	it("lets subagents delegate when they hold every slot, and never runs more than the limit", async () => {
+		const harness = await setup(
+			{
+				orchestrator: definition("orchestrator", "Agent, Read", "You route work."),
+				specialist: definition("specialist", "Read", "You do the work."),
+			},
+			{ subagents: { maxConcurrency: 2 } },
+		);
+		await harness.session.bindExtensions({});
+		let running = 0;
+		let mostRunning = 0;
+		let specialists = 0;
+		const delegateTwice = (name: string) =>
+			fauxAssistantMessage([
+				fauxToolCall("agent", { subagent_type: name, description: "One", prompt: "Do one" }),
+				fauxToolCall("agent", { subagent_type: name, description: "Two", prompt: "Do two" }),
+			]);
+		// Two orchestrators take both slots, then each delegates to two specialists.
+		const respond = async (context: TranscriptContext) => {
+			const prompt = systemPrompt(context);
+			const answered = context.messages.some((message) => message.role === "toolResult");
+			const isSubagent = prompt.includes("You route work.") || prompt.includes("You do the work.");
+			if (isSubagent) mostRunning = Math.max(mostRunning, ++running);
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			if (isSubagent) running--;
+			if (prompt.includes("You do the work.")) {
+				specialists++;
+				return fauxAssistantMessage("Specialist done.");
+			}
+			if (answered) return fauxAssistantMessage("Done.");
+			return delegateTwice(prompt.includes("You route work.") ? "specialist" : "orchestrator");
+		};
+		harness.setResponses(Array.from({ length: 10 }, () => respond));
+
+		await harness.session.prompt("Route the work");
+
+		expect(specialists).toBe(4);
+		expect(mostRunning).toBe(2);
+		expect(harness.getPendingResponseCount()).toBe(0);
+	}, 10_000);
+
+	it("reports a subagent aborted while it waits for a slot, without running it", async () => {
+		const harness = await setup(
+			{ scout: definition("scout", "Read", "You are scout.") },
+			{ subagents: { maxConcurrency: 1 } },
+		);
+		await harness.session.bindExtensions({});
+		let started = 0;
+		harness.setResponses([
+			fauxAssistantMessage([
+				fauxToolCall("agent", { subagent_type: "scout", description: "One", prompt: "Do one" }),
+				fauxToolCall("agent", { subagent_type: "scout", description: "Two", prompt: "Do two" }),
+			]),
+			() => {
+				started++;
+				void harness.session.abort();
+				return fauxAssistantMessage("Too late.");
+			},
+		]);
+
+		await harness.session.prompt("Find it");
+
+		expect(started).toBe(1);
+		const results = harness.session.messages.filter((message) => message.role === "toolResult");
+		expect(results).toHaveLength(2);
+		expect(results[1].isError).toBe(true);
+		expect(results[1].details).toMatchObject({ agent: "scout", status: "aborted", toolCalls: 0 });
+	});
+
+	it("runs a subagent with the default time limit when the setting is not a number", async () => {
+		const harness = await setup(
+			{ scout: definition("scout", "Read", "You are scout.") },
+			{ subagents: { timeoutMs: "20 minutes" } },
+		);
+		await harness.session.bindExtensions({});
+		harness.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("agent", { subagent_type: "scout", description: "Find", prompt: "Find it" }),
+			),
+			async () => {
+				await new Promise((resolve) => setTimeout(resolve, 50));
+				return fauxAssistantMessage("Found.");
+			},
+			fauxAssistantMessage("Done."),
+		]);
+
+		await harness.session.prompt("Find it");
+
+		expect(getToolResult(harness, "agent").details).toMatchObject({ status: "completed" });
+	});
+
 	it("names the available agents when the type is unknown", async () => {
 		const harness = await setup({ scout: definition("scout", "Read", "You are scout.") });
 		await harness.session.bindExtensions({});
@@ -259,4 +382,85 @@ describe("subagents", () => {
 		expect(result.clear_specialist).toBe(true);
 		expect(result.candidates[0].name).toBe("go-expert");
 	});
+});
+
+describe("subagent limits", () => {
+	it.each([
+		["text", "400k"],
+		["null", null],
+		["not a number", Number.NaN],
+		["infinite", Number.POSITIVE_INFINITY],
+		["missing", undefined],
+	])("counts a limit that is %s as the default", (_case, value) => {
+		const invalid = value as number;
+		expect(
+			subagentLimits({ maxDepth: invalid, maxConcurrency: invalid, maxTokens: invalid, timeoutMs: invalid }),
+		).toEqual(DEFAULT_SUBAGENT_LIMITS);
+	});
+
+	it("keeps the numbers that are set, and the defaults of the others", () => {
+		expect(subagentLimits({ maxTokens: 1000, timeoutMs: 0 })).toEqual({
+			...DEFAULT_SUBAGENT_LIMITS,
+			maxTokens: 1000,
+			timeoutMs: 0,
+		});
+		expect(subagentLimits(undefined)).toEqual(DEFAULT_SUBAGENT_LIMITS);
+	});
+
+	it("gives the defaults when the subagents setting is null", () => {
+		expect(subagentLimits(null)).toEqual(DEFAULT_SUBAGENT_LIMITS);
+	});
+});
+
+describe("subagent slots", () => {
+	it.each([
+		["not a number", Number.NaN, 4],
+		["text", "four" as unknown as number, 4],
+		["infinite", Number.POSITIVE_INFINITY, 4],
+		["a fraction", 2.9, 2],
+		["zero", 0, 1],
+		["negative", -3, 1],
+	])("hands out slots when the limit is %s", async (_case, max, expected) => {
+		const limiter = new Limiter(() => subagentLimits({ maxConcurrency: max }).maxConcurrency);
+		let granted = 0;
+		for (let request = 0; request < 6; request++) void limiter.acquire().then(() => granted++);
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(granted).toBe(expected);
+	});
+
+	it("stops waiting for a slot when the signal aborts, and leaves the slot to the next waiter", async () => {
+		const limiter = new Limiter(() => 1);
+		expect(await limiter.acquire()).toBe(true);
+		const controller = new AbortController();
+		const aborted = limiter.acquire(controller.signal);
+		const next = limiter.acquire();
+
+		controller.abort();
+		expect(await aborted).toBe(false);
+		expect(await limiter.acquire(controller.signal)).toBe(false);
+
+		limiter.release();
+		expect(await next).toBe(true);
+	});
+
+	it("ends the parent's wait to take its slot back when the signal aborts, and leaves it without one", async () => {
+		const limiter = new Limiter(() => 1);
+		await limiter.acquire();
+		const parent = new SubagentSlot(limiter);
+		const controller = new AbortController();
+		// Another subagent takes the slot during the delegation and keeps it.
+		const delegation = parent.lendDuring(async () => {
+			await limiter.acquire();
+		}, controller.signal);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		controller.abort();
+		await delegation;
+		parent.release();
+
+		const next = limiter.acquire();
+		expect(await Promise.race([next, Promise.resolve("waiting")])).toBe("waiting");
+		limiter.release();
+		expect(await next).toBe(true);
+	}, 10_000);
 });

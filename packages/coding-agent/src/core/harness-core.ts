@@ -109,13 +109,15 @@ export class CodingHarnessCore {
 				? {
 						authorizationGate: settings.authorizationGate,
 						scopeGuard: settings.scopeGuard,
-						authorize: async (request) => {
+						authorize: async (request, signal) => {
 							const { ui, mode } = getUI();
 							// Nobody can be asked: the call stays blocked until the developer approves in chat.
 							if (!ui || (mode !== "tui" && mode !== "rpc")) return undefined;
 							return ui.confirm(
 								`Allow ${request.effect.kind} operation?`,
 								`${request.effect.reason ?? request.toolName}\n\n${request.effect.command ?? request.fingerprint}`,
+								// An abort closes the dialog; without it the run waits for an answer nobody needs.
+								{ signal },
 							);
 						},
 					}

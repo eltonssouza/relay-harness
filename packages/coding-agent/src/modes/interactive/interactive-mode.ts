@@ -34,11 +34,15 @@ import {
 	CombinedAutocompleteProvider,
 	type Component,
 	Container,
+	type Focusable,
 	fuzzyFilter,
 	getCapabilities,
 	hyperlink,
+	isFocusable,
+	isKeyRelease,
 	Markdown,
 	matchesKey,
+	ProcessTerminal,
 	Spacer,
 	setCapabilityOverrides,
 	setKeybindings,
@@ -434,6 +438,54 @@ export interface InteractiveModeOptions {
 	terminal?: Terminal;
 }
 
+/**
+ * Milliseconds since an extension dialog came on screen, and since the last key, before it takes input.
+ * Above one second because a held key starts to repeat only after the system's initial delay, nominally up
+ * to about 1 s on Windows.
+ */
+const DIALOG_QUIET_MS = 1200;
+
+/**
+ * Terminal input that no key produces: the mouse, focus changes, and replies (private CSI sequences, the
+ * cell size, and OSC, DCS and APC strings).
+ */
+const NOT_A_KEY = /^\x1b(?:\[(?:[<>?M]|[IO]$|6;\d+;\d+t$)|[\]P_].*(?:\x07|\x1b\\)$)/s;
+
+/** A dialog of the extension UI, on screen or waiting for the ones requested before it. */
+class ExtensionDialog extends Container implements Focusable {
+	readonly cancel: () => void;
+	/** Set until the keyboard was quiet for a while, so keys meant for something else do not answer the dialog. */
+	ignoresInput = true;
+	private readonly content: Component & { dispose?(): void };
+
+	constructor(content: Component & { dispose?(): void }, cancel: () => void) {
+		super();
+		this.content = content;
+		this.cancel = cancel;
+		this.addChild(content);
+	}
+
+	// Focusable implementation - propagate to the content for IME cursor positioning
+	get focused(): boolean {
+		return isFocusable(this.content) && this.content.focused;
+	}
+	set focused(value: boolean) {
+		if (isFocusable(this.content)) this.content.focused = value;
+	}
+
+	handleInput(data: string): void {
+		if (!this.ignoresInput) this.content.handleInput?.(data);
+	}
+
+	override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
+		return this.ignoresInput ? undefined : super.handleMouse(event);
+	}
+
+	dispose(): void {
+		this.content.dispose?.();
+	}
+}
+
 export class InteractiveMode {
 	private runtimeHost: AgentSessionRuntime;
 	private renderer: TuiMainScreen | TuiAltScreen;
@@ -538,9 +590,10 @@ export class InteractiveMode {
 	private installChangeWarningShown = false;
 
 	// Extension UI state
-	private extensionSelector: ExtensionSelectorComponent | undefined = undefined;
-	private extensionInput: ExtensionInputComponent | undefined = undefined;
-	private extensionEditor: ExtensionEditorComponent | undefined = undefined;
+	/** Extension dialogs in the order they were requested: the first is on screen, the others wait. */
+	private readonly extensionDialogs: ExtensionDialog[] = [];
+	/** When `DIALOG_QUIET_MS` will have passed since the last key and since the dialog came on screen, in `performance.now()` time. */
+	private quietAt = 0;
 	private extensionTerminalInputSubscriptions = new Set<{
 		handler: (data: string) => { consume?: boolean; data?: string } | undefined;
 		unsubscribe: () => void;
@@ -603,7 +656,7 @@ export class InteractiveMode {
 			tuiMode,
 			showHardwareCursor: this.settingsManager.getShowHardwareCursor(),
 			logDirectory: getAgentDir(),
-			terminal: options.terminal,
+			terminal: this.watchInput(options.terminal ?? new ProcessTerminal()),
 			onRightClickPaste: this.onRightClickPaste,
 			fullscreenCopyOnSelect: this.settingsManager.getFullscreenCopyOnSelect(),
 			fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
@@ -2415,16 +2468,13 @@ export class InteractiveMode {
 		this.renderWidgets();
 	}
 
+	private cancelExtensionDialogs(): void {
+		// Last first, so no waiting dialog is shown on the way.
+		for (const dialog of [...this.extensionDialogs].reverse()) dialog.cancel();
+	}
+
 	private resetExtensionUI(): void {
-		if (this.extensionSelector) {
-			this.hideExtensionSelector();
-		}
-		if (this.extensionInput) {
-			this.hideExtensionInput();
-		}
-		if (this.extensionEditor) {
-			this.hideExtensionEditor();
-		}
+		this.cancelExtensionDialogs();
 		this.ui.hideOverlay();
 		this.clearExtensionTerminalInputListeners();
 		this.setExtensionFooter(undefined);
@@ -2651,6 +2701,91 @@ export class InteractiveMode {
 	}
 
 	/**
+	 * Show a dialog in place of the editor, after the dialogs requested before it. Resolves with the
+	 * value it settles with, or undefined when it is cancelled, waiting or not. A timeout counts from
+	 * the request, as in RPC mode.
+	 */
+	private showExtensionDialog<T>(
+		create: (settle: (value: T | undefined) => void) => Component & { dispose?(): void },
+		signal?: AbortSignal,
+	): Promise<T | undefined> {
+		return new Promise((resolve) => {
+			if (signal?.aborted) {
+				resolve(undefined);
+				return;
+			}
+			const settle = (value: T | undefined) => {
+				const index = this.extensionDialogs.indexOf(dialog);
+				if (index === -1) return;
+				signal?.removeEventListener("abort", dialog.cancel);
+				dialog.dispose();
+				this.extensionDialogs.splice(index, 1);
+				const { children } = this.editorContainer;
+				// Something else on screen, such as a login that took the dialog's place, stays there.
+				if (children.includes(dialog) || children.includes(this.editor)) this.mountExtensionDialog();
+				resolve(value);
+			};
+			const dialog = new ExtensionDialog(create(settle), () => settle(undefined));
+			signal?.addEventListener("abort", dialog.cancel, { once: true });
+			this.extensionDialogs.push(dialog);
+			this.mountExtensionDialog();
+		});
+	}
+
+	/**
+	 * Put the first requested dialog in place of the editor, or the editor back when there is none. A
+	 * first dialog that something else replaced comes back, so the ones behind it are not stuck.
+	 */
+	private mountExtensionDialog(): void {
+		const dialog = this.extensionDialogs[0];
+		if (dialog && this.editorContainer.children.includes(dialog)) return;
+		if (dialog) {
+			this.disposeActiveSelector();
+			dialog.ignoresInput = true;
+			// A key the developer was about to press for something else must not answer the dialog.
+			this.quietAt = performance.now() + DIALOG_QUIET_MS;
+			// Before what is on screen goes away: afterwards the TUI gives the focus to an open overlay instead.
+			this.ui.setFocus(dialog);
+		}
+		this.editorContainer.clear();
+		this.editorContainer.addChild(dialog ?? this.editor);
+		if (!dialog) this.ui.setFocus(this.editor);
+		this.ui.requestRender();
+	}
+
+	/**
+	 * Pass the input of `terminal` through `dispatchInput`. An input listener of the TUI would miss the keys
+	 * that an earlier one consumes, such as those of the fullscreen viewport.
+	 */
+	private watchInput(terminal: Terminal): Terminal {
+		const start = terminal.start.bind(terminal);
+		terminal.start = (onInput, onResize) => start((data) => this.dispatchInput(data, onInput), onResize);
+		return terminal;
+	}
+
+	/**
+	 * Give input to the TUI. The dialog on screen takes it once `DIALOG_QUIET_MS` passed since it came there
+	 * and since the last key, whatever received that key: a key typed before the developer could read the
+	 * dialog must not answer it.
+	 */
+	private dispatchInput(data: string, dispatch: (data: string) => void): void {
+		const dialog = this.extensionDialogs[0];
+		if (dialog && this.editorContainer.children.includes(dialog)) {
+			const focused = this.renderer.getFocusedComponent();
+			if (focused !== dialog) {
+				dialog.ignoresInput = true;
+				// A closed overlay gives the focus back to what had it before, which the dialog may have replaced.
+				if (!focused || focused === this.editor || focused instanceof ExtensionDialog) this.ui.setFocus(dialog);
+			}
+			// Without the focus only a click may reach the dialog, to give it the focus; a key locks it again.
+			const canReach = NOT_A_KEY.test(data) || this.renderer.getFocusedComponent() === dialog;
+			if (performance.now() >= this.quietAt && canReach) dialog.ignoresInput = false;
+		}
+		dispatch(data);
+		if (!isKeyRelease(data) && !NOT_A_KEY.test(data)) this.quietAt = performance.now() + DIALOG_QUIET_MS;
+	}
+
+	/**
 	 * Show a selector for extensions.
 	 */
 	private showExtensionSelector(
@@ -2658,52 +2793,15 @@ export class InteractiveMode {
 		options: string[],
 		opts?: ExtensionUIDialogOptions,
 	): Promise<string | undefined> {
-		return new Promise((resolve) => {
-			if (opts?.signal?.aborted) {
-				resolve(undefined);
-				return;
-			}
-
-			const onAbort = () => {
-				this.hideExtensionSelector();
-				resolve(undefined);
-			};
-			opts?.signal?.addEventListener("abort", onAbort, { once: true });
-
-			this.extensionSelector = new ExtensionSelectorComponent(
-				title,
-				options,
-				(option) => {
-					opts?.signal?.removeEventListener("abort", onAbort);
-					this.hideExtensionSelector();
-					resolve(option);
-				},
-				() => {
-					opts?.signal?.removeEventListener("abort", onAbort);
-					this.hideExtensionSelector();
-					resolve(undefined);
-				},
-				{ tui: this.ui, timeout: opts?.timeout, onToggleToolsExpanded: () => this.toggleToolOutputExpansion() },
-			);
-
-			this.disposeActiveSelector();
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.extensionSelector);
-			this.ui.setFocus(this.extensionSelector);
-			this.ui.requestRender();
-		});
-	}
-
-	/**
-	 * Hide the extension selector.
-	 */
-	private hideExtensionSelector(): void {
-		this.extensionSelector?.dispose();
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
-		this.extensionSelector = undefined;
-		this.ui.setFocus(this.editor);
-		this.ui.requestRender();
+		return this.showExtensionDialog<string>(
+			(settle) =>
+				new ExtensionSelectorComponent(title, options, settle, () => settle(undefined), {
+					tui: this.ui,
+					timeout: opts?.timeout,
+					onToggleToolsExpanded: () => this.toggleToolOutputExpansion(),
+				}),
+			opts?.signal,
+		);
 	}
 
 	/**
@@ -2734,93 +2832,33 @@ export class InteractiveMode {
 		placeholder?: string,
 		opts?: ExtensionUIDialogOptions,
 	): Promise<string | undefined> {
-		return new Promise((resolve) => {
-			if (opts?.signal?.aborted) {
-				resolve(undefined);
-				return;
-			}
-
-			const onAbort = () => {
-				this.hideExtensionInput();
-				resolve(undefined);
-			};
-			opts?.signal?.addEventListener("abort", onAbort, { once: true });
-
-			this.extensionInput = new ExtensionInputComponent(
-				title,
-				placeholder,
-				(value) => {
-					opts?.signal?.removeEventListener("abort", onAbort);
-					this.hideExtensionInput();
-					resolve(value);
-				},
-				() => {
-					opts?.signal?.removeEventListener("abort", onAbort);
-					this.hideExtensionInput();
-					resolve(undefined);
-				},
-				{ tui: this.ui, timeout: opts?.timeout },
-			);
-
-			this.disposeActiveSelector();
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.extensionInput);
-			this.ui.setFocus(this.extensionInput);
-			this.ui.requestRender();
-		});
-	}
-
-	/**
-	 * Hide the extension input.
-	 */
-	private hideExtensionInput(): void {
-		this.extensionInput?.dispose();
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
-		this.extensionInput = undefined;
-		this.ui.setFocus(this.editor);
-		this.ui.requestRender();
+		return this.showExtensionDialog<string>(
+			(settle) =>
+				new ExtensionInputComponent(title, placeholder, settle, () => settle(undefined), {
+					tui: this.ui,
+					timeout: opts?.timeout,
+				}),
+			opts?.signal,
+		);
 	}
 
 	/**
 	 * Show a multi-line editor for extensions (with Ctrl+G support).
 	 */
 	private showExtensionEditor(title: string, prefill?: string): Promise<string | undefined> {
-		return new Promise((resolve) => {
-			this.extensionEditor = new ExtensionEditorComponent(
-				this.ui,
-				this.keybindings,
-				title,
-				prefill,
-				(value) => {
-					this.hideExtensionEditor();
-					resolve(value);
-				},
-				() => {
-					this.hideExtensionEditor();
-					resolve(undefined);
-				},
-				undefined,
-				this.settingsManager.getExternalEditorCommand(),
-			);
-
-			this.disposeActiveSelector();
-			this.editorContainer.clear();
-			this.editorContainer.addChild(this.extensionEditor);
-			this.ui.setFocus(this.extensionEditor);
-			this.ui.requestRender();
-		});
-	}
-
-	/**
-	 * Hide the extension editor.
-	 */
-	private hideExtensionEditor(): void {
-		this.editorContainer.clear();
-		this.editorContainer.addChild(this.editor);
-		this.extensionEditor = undefined;
-		this.ui.setFocus(this.editor);
-		this.ui.requestRender();
+		return this.showExtensionDialog<string>(
+			(settle) =>
+				new ExtensionEditorComponent(
+					this.ui,
+					this.keybindings,
+					title,
+					prefill,
+					settle,
+					() => settle(undefined),
+					undefined,
+					this.settingsManager.getExternalEditorCommand(),
+				),
+		);
 	}
 
 	/**
@@ -6309,10 +6347,13 @@ export class InteractiveMode {
 		reloadBox.addChild(new DynamicBorder(borderColor));
 
 		const previousEditor = this.editor;
-		this.editorContainer.clear();
-		this.editorContainer.addChild(reloadBox);
-		this.ui.setFocus(reloadBox);
-		this.ui.requestRender(true);
+		const showReloadBox = () => {
+			this.editorContainer.clear();
+			this.editorContainer.addChild(reloadBox);
+			this.ui.setFocus(reloadBox);
+			this.ui.requestRender(true);
+		};
+		showReloadBox();
 		await new Promise((resolve) => process.nextTick(resolve));
 
 		const dismissReloadBox = (editor: Component) => {
@@ -6328,6 +6369,10 @@ export class InteractiveMode {
 			if (chatRestoredBeforeSessionStart) {
 				return;
 			}
+			// The old extensions ran until now: a dialog they requested after the first reset would stay
+			// in front of the ones the new extensions request.
+			this.resetExtensionUI();
+			showReloadBox();
 			this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
 			this.outputPad = this.settingsManager.getOutputPad();
 			this.rebuildChatFromMessages();
@@ -6365,6 +6410,8 @@ export class InteractiveMode {
 			dismissReloadBox(this.editor as Component);
 			reloadBoxDismissed = true;
 		} catch (error) {
+			// Until the new extensions start, only the old ones can have requested the dialogs left.
+			if (!chatRestoredBeforeSessionStart) this.cancelExtensionDialogs();
 			if (!reloadBoxDismissed) {
 				dismissReloadBox(previousEditor as Component);
 			}

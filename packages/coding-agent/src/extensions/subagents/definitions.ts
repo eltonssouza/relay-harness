@@ -137,7 +137,15 @@ export function loadAgentCatalog(sources: readonly DefinitionSource[]): AgentCat
 		for (const file of readdirSync(source.directory).sort()) {
 			if (!file.endsWith(".md")) continue;
 			const filePath = join(source.directory, file);
-			const parsed = parseAgentDefinition(readFileSync(filePath, "utf8"), filePath, source);
+			let parsed: AgentDefinition | RejectedDefinition;
+			try {
+				parsed = parseAgentDefinition(readFileSync(filePath, "utf8"), filePath, source);
+			} catch (error) {
+				// A file that cannot be read or parsed must not hide the other agents. After the first line, YAML
+				// messages show the source.
+				const message = error instanceof Error ? error.message : String(error);
+				parsed = { filePath, reason: `cannot be read: ${message.split(/:?\n/, 1)[0]}` };
+			}
 			if ("reason" in parsed) rejected.push(parsed);
 			else if (!agents.has(parsed.name)) agents.set(parsed.name, parsed);
 		}

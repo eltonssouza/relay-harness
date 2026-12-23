@@ -21,7 +21,7 @@ import { parseModelRef, resolveTier } from "../../core/model-tiers.ts";
 import type { ResourceLoader } from "../../core/resource-loader.ts";
 import { createAgentSession } from "../../core/sdk.ts";
 import { SessionManager } from "../../core/session-manager.ts";
-import { type Settings, SettingsManager } from "../../core/settings-manager.ts";
+import { type Settings, SettingsManager, type SubagentSettings } from "../../core/settings-manager.ts";
 import { combineUsage } from "../../core/usage-totals.ts";
 import { type AgentCatalog, type AgentDefinition, agentPrompt } from "./definitions.ts";
 import { type RouterData, routeAgentTool } from "./route.ts";
@@ -29,7 +29,7 @@ import { type RouterData, routeAgentTool } from "./route.ts";
 export interface SubagentLimits {
 	/** Sessions in a delegation chain, the developer's included: 3 allows main, orchestrator and specialist. */
 	maxDepth: number;
-	/** Subagents running at once in one chain. */
+	/** Subagents running at once in one chain. One that waits for its own subagents does not count. */
 	maxConcurrency: number;
 	/** Tokens one subagent may spend before it is stopped. */
 	maxTokens: number;
@@ -44,6 +44,23 @@ export const DEFAULT_SUBAGENT_LIMITS: SubagentLimits = {
 	timeoutMs: 20 * 60_000,
 };
 
+/**
+ * The limits with the `subagents` settings applied. Settings are not validated: one that is not a finite
+ * number counts as the default, because a comparison with it would never stop a subagent, or always.
+ */
+export function subagentLimits(settings?: SubagentSettings | null): SubagentLimits {
+	const limit = (name: keyof SubagentLimits): number => {
+		const value = settings?.[name];
+		return value !== undefined && Number.isFinite(value) ? value : DEFAULT_SUBAGENT_LIMITS[name];
+	};
+	return {
+		maxDepth: limit("maxDepth"),
+		maxConcurrency: limit("maxConcurrency"),
+		maxTokens: limit("maxTokens"),
+		timeoutMs: limit("timeoutMs"),
+	};
+}
+
 export interface AgentToolOptions {
 	/** Depth of the session that owns the tool: 1 for the developer's session. */
 	depth: number;
@@ -54,6 +71,8 @@ export interface AgentToolOptions {
 	settings: () => Settings;
 	/** Shared by every session of one chain, so `maxConcurrency` holds across levels. */
 	limiter: Limiter;
+	/** Slot of the subagent that owns the tool; absent for the developer's session, which holds none. */
+	slot?: SubagentSlot;
 	/** Receives the outcomes of the subagents this tool ran, so an outer delegation sees them too. */
 	onDelegated?: (outcomes: readonly DelegatedOutcome[]) => void;
 	/** Routing data of the installed catalogs, for the `route_agent` tool of delegating subagents. */
@@ -68,7 +87,7 @@ export interface AgentToolDetails {
 	tokens: number;
 }
 
-/** Counts running subagents and queues the rest. */
+/** Hands out the slots of running subagents, in the order they were asked for. */
 export class Limiter {
 	private readonly max: () => number;
 	private active = 0;
@@ -78,15 +97,70 @@ export class Limiter {
 		this.max = max;
 	}
 
-	async run<T>(task: () => Promise<T>): Promise<T> {
-		if (this.active >= Math.max(1, this.max())) await new Promise<void>((resolve) => this.waiting.push(resolve));
-		this.active++;
-		try {
-			return await task();
-		} finally {
-			this.active--;
-			this.waiting.shift()?.();
+	/** Wait for a slot. Resolves false, without a slot, when `signal` aborts first. */
+	async acquire(signal?: AbortSignal): Promise<boolean> {
+		if (signal?.aborted) return false;
+		if (this.active < Math.max(1, Math.floor(this.max()))) {
+			this.active++;
+			return true;
 		}
+		return new Promise((resolve) => {
+			const grant = () => {
+				signal?.removeEventListener("abort", onAbort);
+				resolve(true);
+			};
+			const onAbort = () => {
+				this.waiting.splice(this.waiting.indexOf(grant), 1);
+				resolve(false);
+			};
+			this.waiting.push(grant);
+			signal?.addEventListener("abort", onAbort, { once: true });
+		});
+	}
+
+	/** Give a slot back. The next waiter takes it over, so nobody can take it in between. */
+	release(): void {
+		const next = this.waiting.shift();
+		if (next) next();
+		else this.active--;
+	}
+}
+
+/**
+ * The slot of one running subagent. The subagent gives it up while it waits for its own subagents:
+ * otherwise waiting parents can hold every slot, and the subagents they wait for never start.
+ */
+export class SubagentSlot {
+	private readonly limiter: Limiter;
+	private held = true;
+	private delegations = 0;
+
+	/** Takes over a slot already acquired from `limiter`. */
+	constructor(limiter: Limiter) {
+		this.limiter = limiter;
+	}
+
+	/**
+	 * Run one delegation without the slot. The last of parallel delegations takes a slot again. None
+	 * starts during that wait: the agent loop starts the parallel calls of a step together, and the
+	 * next step only when all of them ended.
+	 */
+	async lendDuring<T>(delegation: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+		this.delegations++;
+		this.release();
+		try {
+			return await delegation();
+		} finally {
+			this.delegations--;
+			if (this.delegations === 0 && (await this.limiter.acquire(signal))) this.held = true;
+		}
+	}
+
+	/** Give the slot back, unless a delegation already did. */
+	release(): void {
+		if (!this.held) return;
+		this.held = false;
+		this.limiter.release();
 	}
 }
 
@@ -173,6 +247,13 @@ function text(value: string): { type: "text"; text: string } {
 	return { type: "text", text: value };
 }
 
+interface SubagentResult {
+	output: string;
+	usage: Usage;
+	details: AgentToolDetails;
+	outcomes: DelegatedOutcome[];
+}
+
 async function runSubagent(
 	definition: AgentDefinition,
 	brief: string,
@@ -180,7 +261,8 @@ async function runSubagent(
 	ctx: ExtensionToolContext,
 	signal: AbortSignal | undefined,
 	onProgress: (line: string) => void,
-): Promise<{ output: string; usage: Usage; details: AgentToolDetails; outcomes: DelegatedOutcome[] }> {
+	slot: SubagentSlot,
+): Promise<SubagentResult> {
 	const settings = options.settings();
 	const model = subagentModel(definition, ctx, settings);
 	if (!model) throw new Error("no model is selected");
@@ -190,7 +272,14 @@ async function runSubagent(
 	const outcomes: DelegatedOutcome[] = [];
 	const customTools = [
 		...(delegates
-			? [agentTool({ ...options, depth: options.depth + 1, onDelegated: (nested) => outcomes.push(...nested) })]
+			? [
+					agentTool({
+						...options,
+						depth: options.depth + 1,
+						slot,
+						onDelegated: (nested) => outcomes.push(...nested),
+					}),
+				]
 			: []),
 		...(routes && options.router ? [routeAgentTool(options.router)] : []),
 	];
@@ -206,16 +295,20 @@ async function runSubagent(
 		customTools,
 		resourceLoader: subagentResourceLoader(`${agentPrompt(definition)}\n\nWorking directory: ${ctx.cwd}`),
 		sessionManager: SessionManager.inMemory(ctx.cwd),
-		settingsManager: SettingsManager.inMemory({
-			// The parent's evidence judges the delegated work; the child does not gate itself.
-			harnessCore: { ...settings.harnessCore, evidence: false },
-			compaction: { enabled: false },
-			retry: { enabled: false },
-			cacheWarming: "off",
-			...(settings.shellPath ? { shellPath: settings.shellPath } : {}),
-			...(settings.shellCommandPrefix ? { shellCommandPrefix: settings.shellCommandPrefix } : {}),
-			...(settings.modelTiers ? { modelTiers: settings.modelTiers } : {}),
-		}),
+		settingsManager: SettingsManager.inMemory(
+			{
+				// The parent's evidence judges the delegated work; the child does not gate itself.
+				harnessCore: { ...settings.harnessCore, evidence: false },
+				compaction: { enabled: false },
+				retry: { enabled: false },
+				cacheWarming: "off",
+				...(settings.shellPath ? { shellPath: settings.shellPath } : {}),
+				...(settings.shellCommandPrefix ? { shellCommandPrefix: settings.shellCommandPrefix } : {}),
+				...(settings.modelTiers ? { modelTiers: settings.modelTiers } : {}),
+			},
+			// Trusted by default otherwise, which would give the child's subagents the project's agents.
+			{ projectTrusted: ctx.isProjectTrusted() },
+		),
 	});
 	const details: AgentToolDetails = {
 		agent: definition.name,
@@ -293,6 +386,27 @@ async function runSubagent(
 	}
 }
 
+/** Run a subagent once it has a slot. One aborted before that never starts. */
+async function runInSlot(
+	definition: AgentDefinition,
+	brief: string,
+	options: AgentToolOptions,
+	ctx: ExtensionToolContext,
+	signal: AbortSignal | undefined,
+	onProgress: (line: string) => void,
+): Promise<SubagentResult> {
+	if (!(await options.limiter.acquire(signal))) {
+		const details: AgentToolDetails = { agent: definition.name, status: "aborted", toolCalls: 0, tokens: 0 };
+		return { output: "", usage: ZERO_USAGE, details, outcomes: [] };
+	}
+	const slot = new SubagentSlot(options.limiter);
+	try {
+		return await runSubagent(definition, brief, options, ctx, signal, onProgress, slot);
+	} finally {
+		slot.release();
+	}
+}
+
 /** The `agent` tool for a session at `options.depth`. */
 export function agentTool(options: AgentToolOptions) {
 	return defineTool<typeof AgentParams, AgentToolDetails | undefined>({
@@ -315,11 +429,11 @@ export function agentTool(options: AgentToolOptions) {
 				};
 			}
 			try {
-				const result = await options.limiter.run(() =>
-					runSubagent(definition, params.prompt, options, ctx, signal, (line) =>
+				const run = () =>
+					runInSlot(definition, params.prompt, options, ctx, signal, (line) =>
 						onUpdate?.({ content: [text(line)], details: undefined }),
-					),
-				);
+					);
+				const result = await (options.slot ? options.slot.lendDuring(run, signal) : run());
 				const failed = result.details.status !== "completed";
 				const report = result.output || "(the agent returned no report)";
 				return {
