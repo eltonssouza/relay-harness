@@ -28,7 +28,7 @@ export function createProjectTrustContext(options: {
 					selectOptions.map((option) => ({ label: option, value: option })),
 				);
 			},
-			confirm: async (title, message) => {
+			confirm: async (title, message, confirmOptions) => {
 				if (!options.hasUI) {
 					return false;
 				}
@@ -36,10 +36,15 @@ export function createProjectTrustContext(options: {
 					return false;
 				}
 				return (
-					(await showStartupSelector(options.settingsManager, `${title}\n${message}`, [
-						{ label: "Yes", value: true },
-						{ label: "No", value: false },
-					])) ?? false
+					(await showStartupSelector(
+						options.settingsManager,
+						`${title}\n${message}`,
+						[
+							{ label: "Yes", value: true },
+							{ label: "No", value: false },
+						],
+						confirmOptions?.authorization ? "Yes" : undefined,
+					)) ?? false
 				);
 			},
 			input: async (title, placeholder) => {

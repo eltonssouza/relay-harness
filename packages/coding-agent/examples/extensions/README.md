@@ -149,7 +149,7 @@ export default function (relay: ExtensionAPI) {
   // Subscribe to lifecycle events
   relay.on("tool_call", async (event, ctx) => {
     if (event.toolName === "bash" && event.input.command?.includes("rm -rf")) {
-      const ok = await ctx.ui.confirm("Dangerous!", "Allow rm -rf?");
+      const ok = await ctx.ui.confirm("Dangerous!", "Allow rm -rf?", { authorization: true });
       if (!ok) return { block: true, reason: "Blocked by user" };
     }
   });

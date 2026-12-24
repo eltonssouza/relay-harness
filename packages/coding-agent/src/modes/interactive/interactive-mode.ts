@@ -88,6 +88,7 @@ import type {
 	ExtensionCommandContext,
 	ExtensionContext,
 	ExtensionRunner,
+	ExtensionUIConfirmOptions,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 	ExtensionWidgetOptions,
@@ -132,6 +133,7 @@ import { getCwdRelativePath } from "../../utils/paths.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { loadAllHighlightLanguages } from "../../utils/syntax-highlight.ts";
 import { ensureTool, type ToolStatus } from "../../utils/tools-manager.ts";
+import { revealedText } from "../../utils/untrusted-text.ts";
 import { checkForNewRelayVersion, type LatestRelayRelease, RELEASES_URL } from "../../utils/version-check.ts";
 import { reportBug } from "./bug-report.ts";
 import { createChatViewport } from "./chat-viewport.ts";
@@ -477,6 +479,16 @@ class ExtensionDialog extends Container implements Focusable {
 		if (!this.ignoresInput) this.content.handleInput?.(data);
 	}
 
+	/** Whether the dialog asks to let something risky run. */
+	get asksApproval(): boolean {
+		return this.content instanceof ExtensionSelectorComponent && this.content.asksApproval;
+	}
+
+	/** Scroll the text of the dialog when `data` is a key for it. False when nothing scrolls. */
+	scroll(data: string): boolean {
+		return !this.ignoresInput && this.content instanceof ExtensionSelectorComponent && this.content.scroll(data);
+	}
+
 	override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
 		return this.ignoresInput ? undefined : super.handleMouse(event);
 	}
@@ -661,6 +673,7 @@ export class InteractiveMode {
 			fullscreenCopyOnSelect: this.settingsManager.getFullscreenCopyOnSelect(),
 			fullscreenWheelScrollLines: this.settingsManager.getFullscreenWheelScrollLines(),
 		});
+		this.renderer.openQuestion = () => this.openApproval();
 		this.ui = createInteractiveTuiReference(() => this.renderer);
 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
 		this.headerContainer = new Container();
@@ -951,6 +964,7 @@ export class InteractiveMode {
 		});
 		nextUi.setClearOnShrink(clearOnShrink);
 		nextUi.onDebug = onDebug;
+		nextUi.openQuestion = previousUi.openQuestion;
 		if (nextUi instanceof TuiMainScreen && this.mainScreenRenderState) {
 			nextUi.restoreRenderState(this.mainScreenRenderState);
 		}
@@ -2749,8 +2763,14 @@ export class InteractiveMode {
 		}
 		this.editorContainer.clear();
 		this.editorContainer.addChild(dialog ?? this.editor);
-		if (!dialog) this.ui.setFocus(this.editor);
+		if (!dialog) this.ui.setBaseFocus(this.editor);
 		this.ui.requestRender();
+	}
+
+	/** The dialog on screen that asks to let something risky run, if any. No overlay may cover what it says. */
+	private openApproval(): ExtensionDialog | undefined {
+		const dialog = this.extensionDialogs[0];
+		return dialog?.asksApproval && this.editorContainer.children.includes(dialog) ? dialog : undefined;
 	}
 
 	/**
@@ -2774,24 +2794,47 @@ export class InteractiveMode {
 			const focused = this.renderer.getFocusedComponent();
 			if (focused !== dialog) {
 				dialog.ignoresInput = true;
-				// A closed overlay gives the focus back to what had it before, which the dialog may have replaced.
-				if (!focused || focused === this.editor || focused instanceof ExtensionDialog) this.ui.setFocus(dialog);
+				// An extension may give the focus to nothing, or to its editor, which the dialog replaced.
+				if (!focused || focused === this.editor) this.ui.setFocus(dialog);
 			}
 			// Without the focus only a click may reach the dialog, to give it the focus; a key locks it again.
 			const canReach = NOT_A_KEY.test(data) || this.renderer.getFocusedComponent() === dialog;
 			if (performance.now() >= this.quietAt && canReach) dialog.ignoresInput = false;
 		}
-		dispatch(data);
+		const focused = this.renderer.getFocusedComponent();
+		const canScroll = focused instanceof ExtensionDialog || focused instanceof ExtensionSelectorComponent;
+		// The fullscreen viewport would take the page keys for the transcript.
+		if (this.renderer.mode === "fullscreen" && canScroll && !isKeyRelease(data) && focused.scroll(data)) {
+			this.ui.requestRender();
+		} else {
+			dispatch(data);
+		}
 		if (!isKeyRelease(data) && !NOT_A_KEY.test(data)) this.quietAt = performance.now() + DIALOG_QUIET_MS;
 	}
 
+	/** The rows a selector in the editor's place can take at `width` with all of it on screen. */
+	private selectorRows(width: number): number {
+		const isFullscreen = this.renderer.mode === "fullscreen";
+		// In regular mode the end of the document is on screen: what is above the selector scrolls away.
+		const above = isFullscreen
+			? [this.pendingMessagesContainer, this.statusContainer, this.widgetContainerAbove]
+			: [];
+		// The fullscreen layout keeps one row for the transcript.
+		let rows = this.ui.terminal.rows - (isFullscreen ? 1 : 0);
+		for (const part of [...above, this.widgetContainerBelow, this.footerContainer]) {
+			rows -= part.render(width).length;
+		}
+		return rows;
+	}
+
 	/**
-	 * Show a selector for extensions.
+	 * Show a selector for extensions. `approval` is the option that lets something risky run.
 	 */
 	private showExtensionSelector(
 		title: string,
 		options: string[],
 		opts?: ExtensionUIDialogOptions,
+		approval?: string,
 	): Promise<string | undefined> {
 		return this.showExtensionDialog<string>(
 			(settle) =>
@@ -2799,6 +2842,8 @@ export class InteractiveMode {
 					tui: this.ui,
 					timeout: opts?.timeout,
 					onToggleToolsExpanded: () => this.toggleToolOutputExpansion(),
+					maxRows: (width) => this.selectorRows(width),
+					approval,
 				}),
 			opts?.signal,
 		);
@@ -2810,9 +2855,10 @@ export class InteractiveMode {
 	private async showExtensionConfirm(
 		title: string,
 		message: string,
-		opts?: ExtensionUIDialogOptions,
+		opts?: ExtensionUIConfirmOptions,
 	): Promise<boolean> {
-		const result = await this.showExtensionSelector(`${title}\n${message}`, ["Yes", "No"], opts);
+		const approval = opts?.authorization ? "Yes" : undefined;
+		const result = await this.showExtensionSelector(`${title}\n${message}`, ["Yes", "No"], opts, approval);
 		return result === "Yes";
 	}
 
@@ -2938,7 +2984,7 @@ export class InteractiveMode {
 				this.statusContainer.addChild(this.activeStatusIndicator);
 			}
 		}
-		this.ui.setFocus(this.editor as Component);
+		this.ui.setBaseFocus(this.editor as Component);
 		this.ui.requestRender();
 	}
 
@@ -2976,7 +3022,7 @@ export class InteractiveMode {
 			this.editorContainer.clear();
 			this.editorContainer.addChild(this.editor);
 			this.editor.setText(savedText);
-			this.ui.setFocus(this.editor);
+			this.ui.setBaseFocus(this.editor);
 			this.ui.requestRender();
 		};
 
@@ -4866,7 +4912,7 @@ export class InteractiveMode {
 			this.activeSelectorDispose = undefined;
 			this.editorContainer.clear();
 			this.editorContainer.addChild(this.editor);
-			this.ui.setFocus(this.editor);
+			this.ui.setBaseFocus(this.editor);
 		};
 		const created = create(done);
 		dispose = created.dispose;
@@ -5914,7 +5960,9 @@ export class InteractiveMode {
 				done();
 				this.ui.requestRender();
 			};
-			const selector = new ExtensionSelectorComponent(title, options, onSelect, onCancel);
+			const selector = new ExtensionSelectorComponent(title, options, onSelect, onCancel, {
+				maxRows: (width) => this.selectorRows(width),
+			});
 			return { component: selector, focus: selector, dispose: () => selector.dispose() };
 		});
 	}
@@ -6118,7 +6166,7 @@ export class InteractiveMode {
 		const restoreEditor = () => {
 			this.editorContainer.clear();
 			this.editorContainer.addChild(this.editor);
-			this.ui.setFocus(this.editor);
+			this.ui.setBaseFocus(this.editor);
 			this.ui.requestRender();
 		};
 
@@ -6172,7 +6220,7 @@ export class InteractiveMode {
 		const restoreEditor = () => {
 			this.editorContainer.clear();
 			this.editorContainer.addChild(this.editor);
-			this.ui.setFocus(this.editor);
+			this.ui.setBaseFocus(this.editor);
 			this.ui.requestRender();
 		};
 
@@ -6203,7 +6251,7 @@ export class InteractiveMode {
 			const restoreDialog = () => {
 				this.editorContainer.clear();
 				this.editorContainer.addChild(dialog);
-				this.ui.setFocus(dialog);
+				this.ui.setBaseFocus(dialog);
 				this.ui.requestRender();
 			};
 			const labels = prompt.options.map((option) => option.label);
@@ -6220,6 +6268,7 @@ export class InteractiveMode {
 					restoreDialog();
 					reject(new Error("Login cancelled"));
 				},
+				{ maxRows: (width) => this.selectorRows(width) },
 			);
 			this.editorContainer.clear();
 			this.editorContainer.addChild(selector);
@@ -6293,7 +6342,7 @@ export class InteractiveMode {
 		const restoreEditor = () => {
 			this.editorContainer.clear();
 			this.editorContainer.addChild(this.editor);
-			this.ui.setFocus(this.editor);
+			this.ui.setBaseFocus(this.editor);
 			this.ui.requestRender();
 		};
 
@@ -6529,6 +6578,7 @@ export class InteractiveMode {
 				editorContainer: this.editorContainer,
 				editor: this.editor,
 				keybindings: this.keybindings,
+				selectorRows: (width) => this.selectorRows(width),
 				showStatus: (message) => this.showStatus(message),
 				showError: (message) => this.showError(message),
 			},
@@ -6686,7 +6736,10 @@ export class InteractiveMode {
 		} else if (action) {
 			notice = "Usage: /harness, /harness forget <constraint id>, /harness clear";
 		}
-		const sections = harness.describe();
+		// The model wrote the operations and the reasons, and what it wrote can hold terminal sequences.
+		const sections = harness
+			.describe()
+			.map(({ title, lines }) => ({ title, lines: lines.map((line) => revealedText(line)) }));
 		const renderInfo = (): string => {
 			let info = `${theme.bold("Harness Core")}\n`;
 			if (notice) info += `${notice}\n`;

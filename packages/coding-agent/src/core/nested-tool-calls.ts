@@ -203,15 +203,28 @@ export class NestedToolCallRunner {
 			arguments: (args ?? {}) as AgentToolCall["arguments"],
 		};
 		const record = scope.recorder.start(toolCall);
-		await this.host.emit({
-			type: "tool_execution_start",
-			toolCallId: toolCall.id,
-			toolName: name,
-			args: toolCall.arguments,
-			parentToolCallId: callerId,
-		});
+		let failure: { error: unknown } | undefined;
+		// Nobody handles an event that fails while the tool runs, which would end the process. The tool
+		// goes on and the call gets its result; the caller gets the first error once the call has ended.
+		const deliver = async (send: () => unknown) => {
+			try {
+				await send();
+			} catch (error) {
+				failure ??= { error };
+			}
+		};
+		await deliver(() =>
+			this.host.emit({
+				type: "tool_execution_start",
+				toolCallId: toolCall.id,
+				toolName: name,
+				args: toolCall.arguments,
+				parentToolCallId: callerId,
+			}),
+		);
 
 		const exclusive =
+			failure === undefined &&
 			!scope.holdsQueue &&
 			(this.host.isSequential() ||
 				this.host.getTools().find((tool) => tool.name === name)?.executionMode === "sequential");
@@ -235,17 +248,9 @@ export class NestedToolCallRunner {
 			holdsQueue: scope.holdsQueue || exclusive,
 		});
 		let outcome: AgentToolCallOutcome;
-		let failure: { error: unknown } | undefined;
-		// Nobody handles an update that fails while the tool runs, which would end the process. The tool
-		// goes on and the call gets its result; the caller gets the first error once the call has ended.
-		const deliver = async (send: () => unknown) => {
-			try {
-				await send();
-			} catch (error) {
-				failure ??= { error };
-			}
-		};
 		try {
+			// A call whose start could not be announced does not run its tool, but it ends like any other.
+			if (failure) throw failure.error;
 			outcome = stopped
 				? failedOutcome(toolCall, "Operation aborted")
 				: await this.host.runToolCall(toolCall, callerId, options.signal, async (partialResult) => {

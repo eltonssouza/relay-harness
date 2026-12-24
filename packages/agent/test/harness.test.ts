@@ -1644,7 +1644,7 @@ describe("shell edits count as changes", () => {
 	});
 
 	it("does not read a heredoc body as commands", () => {
-		const commands = parseShell("cat > a.md <<'EOF'\nnpm test\nrm -rf x\nEOF\nls");
+		const { commands } = parseShell("cat > a.md <<'EOF'\nnpm test\nrm -rf x\nEOF\nls");
 		expect(commands.map((command) => command.argv[0])).toEqual(["cat", "ls"]);
 		expect(classify("cat > a.md <<'EOF'\nnpm test\nEOF")).toMatchObject({ kind: "execute", writes: ["a.md"] });
 	});

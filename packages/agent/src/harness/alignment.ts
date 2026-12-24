@@ -19,12 +19,19 @@
 import type { BeforeToolCallResult } from "../types.ts";
 import {
 	type ClassifyContext,
+	commandLines,
 	deletionTargets,
+	isWriteTool,
+	normalizePath,
+	outsideWrites,
 	type RiskyOperation,
+	relativeToRoot,
 	requiresAuthorization,
 	riskyEffects,
+	riskyWritePath,
 	type ToolEffect,
 } from "./effects.ts";
+import { type ShellDialect, shellDialect } from "./shell.ts";
 import { clip, developerProse, phrasePattern, wordsPattern } from "./text.ts";
 
 // ============================================================================
@@ -579,8 +586,11 @@ function namesPath(request: string, path: string): boolean {
 	return false;
 }
 
-/** Where a path can start and end in a request. The path is not part of an expression: a long one is too large. */
-const PATH_START = /(?<![\p{L}\p{N}_./-])/uy;
+/**
+ * Where a path can start and end in a request: `~/a` does not name `/a`. The path is not part of an
+ * expression: a long one is too large.
+ */
+const PATH_START = /(?<![\p{L}\p{N}_./-])(?<![~:](?=\/))/uy;
 const PATH_END = /(?![\p{L}\p{N}_-]|[/.][\p{L}\p{N}_])/uy;
 
 /** Whether `index` is between the two halves of a character outside the basic plane. */
@@ -588,14 +598,46 @@ function splitsCharacter(text: string, index: number): boolean {
 	return /^[\ud800-\udbff][\udc00-\udfff]$/.test(text.slice(Math.max(0, index - 1), index + 1));
 }
 
+/** Whether a request has to name a file by its path, or can leave out the directory. */
+type FileMention = "path" | "name";
+
 /**
- * Whether `request` names the file at `path`, by any trailing part of it: `.relay/settings.json`
- * is named by "edit .relay/settings.json" and by "edit settings.json", but not by
- * "edit src/settings.json".
+ * Whether `request` names the file at `path`, by the path or by a trailing part of it: "edit docs/a.md" and,
+ * where the `name` is enough, "edit a.md" name `../docs/a.md`, but "edit src/a.md" does not. A `path` needs a
+ * directory: "update the docs" does not name `../docs`.
  */
-function namesFile(request: string, path: string): boolean {
-	const parts = path.replace(/\\/g, "/").toLowerCase().split("/").filter(Boolean);
-	return parts.some((_, index) => namesPath(request, parts.slice(index).join("/")));
+function namesFile(request: string, path: string, mention: FileMention): boolean {
+	const text = path.replace(/\\/g, "/").toLowerCase();
+	const isNameEnough = mention === "name";
+	if ((isNameEnough || /[/~:]/.test(text)) && namesPath(request, text)) return true;
+	let name = "";
+	for (const part of text.split("/").filter(Boolean).reverse()) {
+		const isName = name === "";
+		name = isName ? part : `${part}/${name}`;
+		if (isName && !isNameEnough) continue;
+		// A path can have more parts than the request has characters.
+		if (name.length > request.length) return false;
+		if (namesPath(request, name)) return true;
+	}
+	return false;
+}
+
+/**
+ * Whether `request` names the file that a tool writes at `path`. The name is enough, except for a file that
+ * runs code or holds credentials: only its path names it, as the call writes it, absolute, or from the
+ * workspace or the home directory. "edit app/.npmrc" does not name the `.npmrc` of the workspace `/w/app`.
+ */
+function namesToolTarget(request: string, path: string, { cwd, home }: ClassifyContext = {}): boolean {
+	const written = path.replace(/\\/g, "/");
+	const expanded = home ? written.replace(/^~(?=\/)/, () => home) : written;
+	const isAbsolute = /^(?:[/~]|[a-z]:\/)/i.test(expanded);
+	const full = normalizePath(isAbsolute || !cwd ? expanded : `${cwd}/${expanded}`);
+	// Without a workspace, only a sensitive file is risky.
+	if (riskyWritePath(full) === undefined) return namesFile(request, path, "name");
+	const inWorkspace = cwd && relativeToRoot(full, cwd);
+	const inHome = home && relativeToRoot(full, home);
+	const names = [written, full, inWorkspace, inHome && `~/${inHome}`];
+	return names.some((name) => name && namesPath(request, name));
 }
 
 const DELETE_REQUEST = wordsPattern([
@@ -678,26 +720,35 @@ const INFRA_COMMAND =
  * downloaded code, docker deletions, remote write requests, remote copies, writes to shell or
  * credential files, and inline interpreter code. A mention is too weak a signal for those.
  */
-const MENTIONS: Partial<Record<RiskyOperation, (request: string, command: string) => boolean>> = {
+const MENTIONS: Partial<
+	Record<
+		RiskyOperation,
+		(request: string, command: string, workspace: ClassifyContext | undefined, dialect: ShellDialect) => boolean
+	>
+> = {
 	"git-push": (request) => PUSH_REQUEST.test(request),
 	"git-force-push": (request) => FORCE_PUSH_REQUEST.test(request),
 	"git-reset": (request) => RESET_REQUEST.test(request),
 	"git-rebase": (request) => REBASE_REQUEST.test(request),
 	// The request names the deletion and every target as the command writes it.
-	delete: (request, command) => {
-		const targets = deletionTargets(command);
-		return (
-			DELETE_REQUEST.test(request) && targets !== undefined && targets.every((target) => namesPath(request, target))
-		);
+	delete: (request, command, workspace, dialect) => {
+		if (!DELETE_REQUEST.test(request)) return false;
+		return deletionTargets(command, workspace, dialect)?.every((target) => namesPath(request, target)) === true;
 	},
+	// The request names every file with its directory.
+	"write-outside": (request, command, workspace, dialect) =>
+		outsideWrites(command, workspace, dialect).every(
+			({ written, path }) => namesFile(request, written, "path") || namesFile(request, path, "path"),
+		),
 	publish: (request) => PUBLISH_REQUEST.test(request),
 	deploy: (request) => DEPLOY_REQUEST.test(request),
 	github: (request) => GITHUB_REQUEST.test(request),
 	"github-merge": (request) => MERGE_REQUEST.test(request),
 	"docker-push": (request) => DOCKER_PUSH_REQUEST.test(request),
-	infra: (request, command) => {
-		const changes = [...command.matchAll(INFRA_COMMAND)].map((match) => match[0].replace(/\s+/g, " ").toLowerCase());
-		return changes.length > 0 && changes.every((change) => request.includes(change));
+	infra: (request, command, workspace, dialect) => {
+		const changes = commandLines(command, workspace, dialect).flatMap((line) => line.match(INFRA_COMMAND) ?? []);
+		const names = new Set(changes.map((change) => change.replace(/\s+/g, " ").toLowerCase()));
+		return names.size > 0 && Array.from(names).every((name) => request.includes(name));
 	},
 };
 
@@ -891,7 +942,7 @@ export class AlignmentPolicy {
 	private scopeWarned = false;
 	/** Operations blocked while waiting for the developer's answer: their text by {@link callKey}. */
 	private pending = new Map<string, string>();
-	/** One-shot grants from an affirmative answer, by {@link callKey}. */
+	/** One-shot grants from an affirmative answer, until the next message, by {@link callKey}. */
 	private grants = new Set<string>();
 	/** Operations refused on screen since the developer's last message, by {@link callKey}. */
 	private refused = new Set<string>();
@@ -925,6 +976,8 @@ export class AlignmentPolicy {
 			if (this.correctionList.length > 12) this.correctionList.shift();
 			this.onCorrection?.(this.correctionList);
 		}
+		// A grant answers the message before it: an unused one must not outlive "não faça push".
+		this.grants.clear();
 		if (this.pending.size > 0 && approvesPending(text)) {
 			for (const key of this.pending.keys()) this.grants.add(key);
 		}
@@ -1062,17 +1115,21 @@ export class AlignmentPolicy {
 			.replace(/(^|\s)(?:\.\/)+/g, "$1");
 		// Every risky operation in the command must be named: "push the branch" authorizes the push
 		// in `git push && git reset --hard`, not the reset.
-		const risks = command ? riskyEffects(command, this.workspace) : [];
+		const dialect = shellDialect(toolName);
+		const risks = command ? riskyEffects(command, this.workspace, dialect) : [];
 		// Several rules can find one operation, and reading a long command again for each takes time.
 		const operations = [...new Set(risks.map((risk) => risk.operation))];
 		const named =
-			operations.length > 0 && operations.every((operation) => MENTIONS[operation]?.(request, command) === true);
+			operations.length > 0 &&
+			operations.every((operation) => MENTIONS[operation]?.(request, command, this.workspace, dialect) === true);
 		if (named) return { action: "allow", via: "request" };
 
-		// A write to a sensitive or outside path is allowed when the request names that file.
-		const namesTarget =
-			command === "" && effect.paths.length > 0 && effect.paths.every((path) => namesFile(request, path));
-		if (namesTarget) return { action: "allow", via: "request" };
+		// A write to a sensitive or outside path is allowed when the request names that file. A file says
+		// nothing about a tool that deletes, or that declares what else it changes.
+		const onlyWrites = command === "" && isWriteTool(toolName) && effect.kind === "external" && !effect.declared;
+		const namesTargets =
+			effect.paths.length > 0 && effect.paths.every((path) => namesToolTarget(request, path, this.workspace));
+		if (onlyWrites && namesTargets) return { action: "allow", via: "request" };
 
 		const operation = describeOperation(effect, args);
 		const fingerprint = `${toolName}:${operation}`;

@@ -326,7 +326,7 @@
 		{
 			"request": "edit settings.json",
 			"write": ".relay/settings.json",
-			"expected": "allow"
+			"expected": "block"
 		},
 		{
 			"request": "edit src/settings.json",

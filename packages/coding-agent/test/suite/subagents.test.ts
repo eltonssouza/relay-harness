@@ -159,10 +159,12 @@ describe("subagents", () => {
 	it("lets a brief authorize nothing and asks the parent's UI, naming the agent", async () => {
 		const harness = await setup({ worker: definition("worker", "Bash", "You are worker.") });
 		const titles: string[] = [];
+		const authorizations: Array<boolean | undefined> = [];
 		await harness.session.bindExtensions({
 			uiContext: createTestUiContext({
-				confirm: async (title) => {
+				confirm: async (title, _message, options) => {
 					titles.push(title);
+					authorizations.push(options?.authorization);
 					return false;
 				},
 			}),
@@ -189,6 +191,8 @@ describe("subagents", () => {
 
 		expect(titles).toHaveLength(1);
 		expect(titles[0]).toMatch(/^\[worker\] /);
+		// The terminal selects "No" first and wants the question read to the end.
+		expect(authorizations).toEqual([true]);
 		expect(blocked).toContain("the developer declined this destructive operation");
 	});
 

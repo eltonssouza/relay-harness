@@ -20,6 +20,7 @@ import { revealedText } from "../utils/untrusted-text.ts";
 import type { ExtensionMode, ExtensionUIContext, ToolAnnotations } from "./extensions/index.ts";
 import type { SessionManager } from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
+import { resolveToCwd } from "./tools/path-utils.ts";
 import { createGitWorkspaceProbe } from "./workspace-probe.ts";
 
 /** The harness state of a session as data, for `/harness`-like views outside the terminal (RPC). */
@@ -69,16 +70,35 @@ function annotatedEffect(toolCall: AgentToolCall, annotations: ToolAnnotations |
 	const paths = typeof path === "string" ? [path] : [];
 	if (annotations.readOnlyHint === true) return { kind: "read", paths };
 	if (annotations.destructiveHint === true) {
-		return { kind: "destructive", paths, reason: `the tool ${toolCall.name} declares that it is destructive` };
+		return {
+			kind: "destructive",
+			paths,
+			declared: true,
+			reason: `the tool ${toolCall.name} declares that it is destructive`,
+		};
 	}
 	if (annotations.readOnlyHint === false && annotations.openWorldHint === true) {
 		return {
 			kind: "external",
 			paths,
+			declared: true,
 			reason: `the tool ${toolCall.name} declares that it changes an external system`,
 		};
 	}
 	return undefined;
+}
+
+/**
+ * The path that `write` and `edit` use for their argument, or undefined for a file URL they reject: one of
+ * another host, or with a bad escape.
+ */
+function toolPath(path: string, cwd: string): string | undefined {
+	try {
+		return resolveToCwd(path, cwd);
+	} catch (error) {
+		if (error instanceof TypeError || error instanceof URIError) return undefined;
+		throw error;
+	}
 }
 
 /**
@@ -221,6 +241,7 @@ export class CodingHarnessCore {
 							// An abort closes the dialog; without it the run waits for an answer nobody needs.
 							return ui.confirm(`Allow ${request.effect.kind} operation?`, authorizationQuestion(request), {
 								signal,
+								authorization: true,
 							});
 						},
 					}
@@ -238,7 +259,12 @@ export class CodingHarnessCore {
 						}
 					: false,
 			verifyCommands: settings.verifyCommands,
-			workspace: { cwd: options.cwd, home: homedir(), tempDir: tmpdir() },
+			workspace: {
+				cwd: options.cwd,
+				home: homedir(),
+				tempDir: tmpdir(),
+				resolveToolPath: (path) => toolPath(path, options.cwd),
+			},
 			classifyEffect: (toolCall) => annotatedEffect(toolCall, options.getToolAnnotations(toolCall.name)),
 			onEvent: (event) => this.handleEvent(event, getUI),
 		});

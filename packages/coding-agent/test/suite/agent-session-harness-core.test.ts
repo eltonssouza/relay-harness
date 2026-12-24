@@ -267,6 +267,7 @@ describe("AgentSession harness core", () => {
 	it("closes the authorization dialog when the run is aborted, and grants nothing", async () => {
 		const { harness, calls } = await create();
 		let asked = 0;
+		let isAuthorization: boolean | undefined;
 		await harness.session.bindExtensions({
 			mode: "tui",
 			uiContext: createTestUiContext({
@@ -274,6 +275,7 @@ describe("AgentSession harness core", () => {
 				confirm: (_title, _message, options) =>
 					new Promise((resolve) => {
 						asked++;
+						isAuthorization = options?.authorization;
 						options?.signal?.addEventListener("abort", () => resolve(false), { once: true });
 						if (asked === 1) setTimeout(() => void harness.session.abort(), 0);
 						else resolve(false);
@@ -287,6 +289,8 @@ describe("AgentSession harness core", () => {
 
 		expect(getMessageText(getToolResult(harness, "bash"))).toContain("Operation aborted");
 		expect(harness.session.harnessCore.snapshot().pendingAuthorizations).toEqual([]);
+		// The terminal then selects "No" and waits for the end of the question.
+		expect(isAuthorization).toBe(true);
 
 		// A short yes approves only what the agent asked for in chat, not the dialog the abort closed.
 		harness.setResponses([push, fauxAssistantMessage("The push was declined.")]);

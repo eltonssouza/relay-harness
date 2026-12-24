@@ -318,6 +318,8 @@ type OverlayStackEntry = {
 	preFocus: Component | null;
 	hidden: boolean;
 	focusOrder: number;
+	/** Gave the focus up with `unfocus()`, and did not get it since. */
+	released?: boolean;
 	bounds?: OverlayBounds;
 };
 
@@ -456,6 +458,8 @@ export interface TUI extends Component {
 	terminal: Terminal;
 	onDebug?: () => void;
 	readonly fullRedraws: number;
+	/** Set while components render for a frame that goes to the terminal, not to be measured or logged. */
+	readonly isDrawing: boolean;
 	addChild(component: Component): void;
 	removeChild(component: Component): void;
 	clear(): void;
@@ -464,6 +468,11 @@ export interface TUI extends Component {
 	getClearOnShrink(): boolean;
 	setClearOnShrink(enabled: boolean): void;
 	setFocus(component: Component | null): void;
+	/**
+	 * Make `component` the one below the overlays that takes the keys, in place of what left the screen there.
+	 * An overlay on screen that has the focus, or had it before, takes them first.
+	 */
+	setBaseFocus(component: Component): void;
 	showOverlay(component: Component, options?: OverlayOptions): OverlayHandle;
 	hideOverlay(): void;
 	hasOverlay(): boolean;
@@ -496,10 +505,18 @@ export abstract class TuiBase extends Container implements TUI {
 	abstract readonly mode: TuiMode;
 	public terminal: Terminal;
 	private focusedComponent: Component | null = null;
+	/** The last component below the overlays that was given the focus. */
+	private baseFocus: Component | null = null;
 	private inputListeners = new Set<TuiInputListener>();
 
 	/** Global callback for debug key (Shift+Ctrl+D). Called before input is forwarded to focused component. */
 	public onDebug?: () => void;
+	/**
+	 * The component below the overlays that asks something the developer must read, while it is on screen.
+	 * Meanwhile the only overlay on screen is the one that has the focus. The others keep their state, and are
+	 * back when it returns undefined.
+	 */
+	public openQuestion: () => Component | undefined = () => undefined;
 	private renderRequested = false;
 	private immediateRenderScheduled = false;
 	private renderTimer: NodeJS.Timeout | undefined;
@@ -508,6 +525,7 @@ export abstract class TuiBase extends Container implements TUI {
 	private showHardwareCursor = false;
 	private clearOnShrink = false;
 	protected fullRedrawCount = 0;
+	private drawing = false;
 	protected stopped = false;
 	/**
 	 * Color queries waiting for their DA1 reply, oldest first. Terminals answer in order, so color
@@ -539,6 +557,19 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	protected abstract doRender(): void;
+
+	private draw(): void {
+		this.drawing = true;
+		try {
+			this.doRender();
+		} finally {
+			this.drawing = false;
+		}
+	}
+
+	get isDrawing(): boolean {
+		return this.drawing;
+	}
 
 	protected resetRenderState(): void {}
 
@@ -588,6 +619,45 @@ export abstract class TuiBase extends Container implements TUI {
 		this.setFocusInternal({ component, overlayFocusRestore: "clear" });
 	}
 
+	setBaseFocus(component: Component): void {
+		this.baseFocus = component;
+		this.handOverFocus();
+	}
+
+	/**
+	 * The one rule for who gets the focus when something gives it up: the overlay `leaving`, or what was below
+	 * the overlays. The focus stays where it is if that is still on screen. Otherwise it goes to the first of
+	 * these that is on screen: the open question, the overlay that had the focus before what left below the
+	 * overlays, the topmost capturing overlay, and what had the focus before `leaving`. If none is, it goes to
+	 * the last component below the overlays that had it.
+	 */
+	private handOverFocus(leaving?: OverlayStackEntry, overlayFocusRestore: OverlayFocusRestorePolicy = "clear"): void {
+		if (leaving ? !this.hasFocus(leaving) : this.isOnScreen(this.focusedComponent)) return;
+		// Only another overlay passes the focus on to one that gave it up.
+		const overlay = this.getTopmostVisibleOverlay(leaving !== undefined);
+		const next = [
+			this.openQuestion(),
+			leaving ? undefined : this.getInterruptedOverlay()?.component,
+			overlay === leaving ? undefined : overlay?.component,
+			leaving?.preFocus,
+		].find((candidate) => this.isOnScreen(candidate));
+		this.setFocusInternal({
+			component: next ?? this.baseFocus ?? leaving?.preFocus ?? null,
+			overlayFocusRestore,
+		});
+	}
+
+	/** Whether `entry` or a component in it has the focus. */
+	private hasFocus(entry: OverlayStackEntry): boolean {
+		return this.focusedComponent !== null && this.containsComponent(entry.component, this.focusedComponent);
+	}
+
+	private isOnScreen(component: Component | null | undefined): boolean {
+		if (!component) return false;
+		const overlay = this.overlayStack.find((entry) => this.containsComponent(entry.component, component));
+		return overlay ? this.isOverlayOnScreen(overlay) : this.isComponentMounted(component);
+	}
+
 	private setFocusInternal({
 		component,
 		overlayFocusRestore,
@@ -597,6 +667,9 @@ export abstract class TuiBase extends Container implements TUI {
 	}): void {
 		const previousFocus = this.focusedComponent;
 		let nextFocus = component;
+		if (component && !this.overlayStack.some((entry) => this.containsComponent(entry.component, component))) {
+			this.baseFocus = component;
+		}
 		const previousFocusedOverlay = previousFocus
 			? this.overlayStack.find((entry) => entry.component === previousFocus && this.isOverlayVisible(entry))
 			: undefined;
@@ -649,8 +722,11 @@ export abstract class TuiBase extends Container implements TUI {
 			? this.overlayStack.find((entry) => entry.component === nextFocus && this.isOverlayVisible(entry))
 			: undefined;
 		if (focusedOverlay) {
+			focusedOverlay.released = false;
 			this.overlayFocusRestore = { status: "eligible", overlay: focusedOverlay };
 		}
+		// The focus decides which overlay is on screen.
+		if (previousFocus !== nextFocus && this.openQuestion()) this.requestRender();
 	}
 
 	private clearOverlayFocusRestore(): void {
@@ -676,6 +752,14 @@ export abstract class TuiBase extends Container implements TUI {
 			return { status: "inactive" };
 		}
 		return restoreState;
+	}
+
+	/** The overlay that had the focus last, unless it named another target for when it would get it back. */
+	private getInterruptedOverlay(): OverlayStackEntry | undefined {
+		const restoreState = this.getVisibleOverlayFocusRestore();
+		if (restoreState.status === "inactive") return undefined;
+		const isRetargeted = restoreState.status === "blocked" && restoreState.resume.status === "focus-target";
+		return isRetargeted ? undefined : restoreState.overlay;
 	}
 
 	private isOverlayFocusAncestor(entry: OverlayStackEntry, component: Component): boolean {
@@ -733,32 +817,14 @@ export abstract class TuiBase extends Container implements TUI {
 
 		// Return handle for controlling this overlay
 		return {
-			hide: () => {
-				const index = this.overlayStack.indexOf(entry);
-				if (index !== -1) {
-					this.clearOverlayFocusRestoreFor(entry);
-					this.retargetOverlayPreFocus(entry);
-					this.overlayStack.splice(index, 1);
-					// Restore focus if this overlay had focus
-					if (this.focusedComponent === component) {
-						const topVisible = this.getTopmostVisibleOverlay();
-						this.setFocus(topVisible?.component ?? entry.preFocus);
-					}
-					if (this.overlayStack.length === 0) this.hideTerminalCursor();
-					this.requestRender();
-				}
-			},
+			hide: () => this.removeOverlay(entry),
 			setHidden: (hidden: boolean) => {
 				if (entry.hidden === hidden) return;
 				entry.hidden = hidden;
 				// Update focus when hiding/showing
 				if (hidden) {
 					this.clearOverlayFocusRestoreFor(entry);
-					// If this overlay had focus, move focus to next visible or preFocus
-					if (this.focusedComponent === component) {
-						const topVisible = this.getTopmostVisibleOverlay();
-						this.setFocus(topVisible?.component ?? entry.preFocus);
-					}
+					this.handOverFocus(entry);
 				} else {
 					// Restore focus to this overlay when showing (if it's actually visible)
 					if (!options?.nonCapturing && this.isOverlayVisible(entry)) {
@@ -776,6 +842,7 @@ export abstract class TuiBase extends Container implements TUI {
 				this.requestRender();
 			},
 			unfocus: (unfocusOptions) => {
+				entry.released = true;
 				const isFocused = this.focusedComponent === component;
 				const restoreState = this.overlayFocusRestore;
 				const hasPendingRestore = restoreState.status !== "inactive" && restoreState.overlay === entry;
@@ -799,11 +866,8 @@ export abstract class TuiBase extends Container implements TUI {
 					return;
 				}
 				this.clearOverlayFocusRestoreFor(entry);
-				if (isFocused || unfocusOptions) {
-					const topVisible = this.getTopmostVisibleOverlay();
-					const fallbackTarget = topVisible && topVisible !== entry ? topVisible.component : entry.preFocus;
-					this.setFocus(unfocusOptions ? unfocusOptions.target : fallbackTarget);
-				}
+				if (unfocusOptions) this.setFocus(unfocusOptions.target);
+				else this.handOverFocus(entry);
 				this.requestRender();
 			},
 			isFocused: () => this.focusedComponent === component,
@@ -817,15 +881,16 @@ export abstract class TuiBase extends Container implements TUI {
 	/** Hide the topmost overlay and restore previous focus. */
 	hideOverlay(): void {
 		const overlay = this.overlayStack[this.overlayStack.length - 1];
-		if (!overlay) return;
-		this.clearOverlayFocusRestoreFor(overlay);
-		this.retargetOverlayPreFocus(overlay);
-		this.overlayStack.pop();
-		if (this.focusedComponent === overlay.component) {
-			// Find topmost visible overlay, or fall back to preFocus
-			const topVisible = this.getTopmostVisibleOverlay();
-			this.setFocus(topVisible?.component ?? overlay.preFocus);
-		}
+		if (overlay) this.removeOverlay(overlay);
+	}
+
+	private removeOverlay(entry: OverlayStackEntry): void {
+		const index = this.overlayStack.indexOf(entry);
+		if (index === -1) return;
+		this.clearOverlayFocusRestoreFor(entry);
+		this.retargetOverlayPreFocus(entry);
+		this.overlayStack.splice(index, 1);
+		this.handOverFocus(entry);
 		if (this.overlayStack.length === 0) this.hideTerminalCursor();
 		this.requestRender();
 	}
@@ -837,7 +902,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	/** Check if there are any visible overlays */
 	hasOverlay(): boolean {
-		return this.overlayStack.some((o) => this.isOverlayVisible(o));
+		return this.overlayStack.some((o) => this.isOverlayOnScreen(o));
 	}
 
 	/** Check if the focused component is a visible overlay */
@@ -896,11 +961,18 @@ export abstract class TuiBase extends Container implements TUI {
 		return true;
 	}
 
+	/** Whether a visible overlay is not left out, see {@link openQuestion}. */
+	private isOverlayOnScreen(entry: OverlayStackEntry): boolean {
+		if (!this.isOverlayVisible(entry)) return false;
+		return !this.openQuestion() || this.hasFocus(entry);
+	}
+
 	/** Find the visual-frontmost visible capturing overlay, if any */
-	private getTopmostVisibleOverlay(): OverlayStackEntry | undefined {
+	private getTopmostVisibleOverlay(includesReleased: boolean): OverlayStackEntry | undefined {
 		let topmost: OverlayStackEntry | undefined;
 		for (const overlay of this.overlayStack) {
-			if (overlay.options?.nonCapturing || !this.isOverlayVisible(overlay)) continue;
+			if (overlay.options?.nonCapturing || !this.isOverlayOnScreen(overlay)) continue;
+			if (overlay.released && !includesReleased) continue;
 			if (!topmost || overlay.focusOrder > topmost.focusOrder) {
 				topmost = overlay;
 			}
@@ -984,7 +1056,7 @@ export abstract class TuiBase extends Container implements TUI {
 		this.renderRequested = false;
 		this.cancelRenderTimer();
 		this.lastRenderAt = performance.now();
-		this.doRender();
+		this.draw();
 	}
 
 	requestRender(force = false): void {
@@ -1011,7 +1083,7 @@ export abstract class TuiBase extends Container implements TUI {
 			this.cancelRenderTimer();
 			this.renderRequested = false;
 			this.lastRenderAt = performance.now();
-			this.doRender();
+			this.draw();
 		});
 	}
 
@@ -1034,7 +1106,7 @@ export abstract class TuiBase extends Container implements TUI {
 			}
 			this.renderRequested = false;
 			this.lastRenderAt = performance.now();
-			this.doRender();
+			this.draw();
 			if (this.renderRequested) {
 				this.scheduleRender();
 			}
@@ -1079,19 +1151,12 @@ export abstract class TuiBase extends Container implements TUI {
 
 		// If focused component is an overlay, verify it's still visible
 		// (visibility can change due to terminal resize or visible() callback)
-		const focusedOverlay = this.overlayStack.find((o) => o.component === this.focusedComponent);
-		if (focusedOverlay && !this.isOverlayVisible(focusedOverlay)) {
-			// Focused overlay is no longer visible, redirect to topmost visible overlay
-			const topVisible = this.getTopmostVisibleOverlay();
-			if (topVisible) {
-				this.setFocus(topVisible.component);
-			} else {
-				this.setFocusInternal({ component: focusedOverlay.preFocus, overlayFocusRestore: "preserve" });
-			}
-		}
+		const focusedOverlay = this.overlayStack.find((o) => this.hasFocus(o));
+		if (focusedOverlay && !this.isOverlayVisible(focusedOverlay)) this.handOverFocus(focusedOverlay, "preserve");
 
 		const focusIsOverlay = this.overlayStack.some((o) => o.component === this.focusedComponent);
-		if (!focusIsOverlay) {
+		// Only the developer or an extension takes the keys from an open question.
+		if (!focusIsOverlay && !this.openQuestion()) {
 			const restoreState = this.getVisibleOverlayFocusRestore();
 			if (restoreState.status === "eligible") {
 				this.setFocus(restoreState.overlay.component);
@@ -1349,7 +1414,7 @@ export abstract class TuiBase extends Container implements TUI {
 		const rendered: { entry: OverlayStackEntry; overlayLines: string[]; row: number; col: number; w: number }[] = [];
 		let minLinesNeeded = result.length;
 
-		const visibleEntries = this.overlayStack.filter((e) => this.isOverlayVisible(e));
+		const visibleEntries = this.overlayStack.filter((e) => this.isOverlayOnScreen(e));
 		visibleEntries.sort((a, b) => a.focusOrder - b.focusOrder);
 		for (const entry of visibleEntries) {
 			const { component, options } = entry;

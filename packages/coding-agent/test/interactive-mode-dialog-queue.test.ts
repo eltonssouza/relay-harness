@@ -1,10 +1,20 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type Component, Container, CURSOR_MARKER, type TuiMode, type TuiMouseEvent } from "@relay-harness/tui";
+import {
+	type Component,
+	Container,
+	CURSOR_MARKER,
+	type OverlayHandle,
+	type OverlayOptions,
+	setKeybindings,
+	type TuiMode,
+	type TuiMouseEvent,
+} from "@relay-harness/tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import type { ExtensionUIContext, ProjectTrustContext } from "../src/core/extensions/index.ts";
+import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
@@ -15,6 +25,7 @@ const ESCAPE = "\x1b";
 const UP = "\x1b[A";
 const DOWN = "\x1b[B";
 const PAGE_UP = "\x1b[5~";
+const CTRL_F = "\x06";
 /** Time without a key after which a dialog takes input. */
 const QUIET_MS = 1200;
 /** Nominally the longest time Windows waits before it repeats a held key. */
@@ -26,6 +37,7 @@ interface DialogMode {
 	renderer: { getFocusedComponent(): Component | null };
 	editor: Component;
 	editorContainer: Container;
+	footerContainer: Container;
 	createExtensionUIContext(): ExtensionUIContext;
 	createProjectTrustContext(cwd: string): ProjectTrustContext;
 	showSelector(create: (done: () => void) => { component: Component; focus: Component }): void;
@@ -61,6 +73,8 @@ function createDialogs(tuiMode: TuiMode = "regular") {
 	}) as unknown as DialogMode;
 	// The parts of a reset that need a whole session.
 	Object.assign(mode, { setupAutocompleteProvider: vi.fn(), updateTerminalTitle: vi.fn() });
+	// The footer reads a whole session too.
+	Object.assign(mode.footerContainer, { render: () => [] });
 	const { editor, editorContainer } = mode;
 	mode.ui.addChild(editorContainer);
 	mode.ui.setFocus(editor);
@@ -109,11 +123,11 @@ function createDialogs(tuiMode: TuiMode = "regular") {
 	};
 }
 
-/** Show an overlay that takes the focus, as an extension does. */
-async function showOverlay(ui: ExtensionUIContext) {
+/** Show an overlay as an extension does. It takes the focus unless `overlayOptions` say otherwise. */
+async function showOverlay(ui: ExtensionUIContext, overlayOptions: OverlayOptions = {}) {
 	const overlay = new KeyRecorder();
 	let close = () => {};
-	let focus = () => {};
+	let handle: OverlayHandle | undefined;
 	void ui.custom<void>(
 		(_tui, _theme, _keybindings, done) => {
 			close = () => done();
@@ -121,13 +135,15 @@ async function showOverlay(ui: ExtensionUIContext) {
 		},
 		{
 			overlay: true,
-			onHandle: (handle) => {
-				focus = () => handle.focus();
+			overlayOptions,
+			onHandle: (opened) => {
+				handle = opened;
 			},
 		},
 	);
 	await vi.advanceTimersByTimeAsync(0);
-	return { overlay, close, focus };
+	if (!handle) throw new Error("The overlay did not open");
+	return { overlay, close, focus: handle.focus, unfocus: handle.unfocus };
 }
 
 /** What `promise` settled with so far, or "pending". */
@@ -556,7 +572,7 @@ describe("InteractiveMode extension dialogs", () => {
 	});
 
 	it("leaves the keys to an overlay the developer went back to, and answers the dialog after it closes", async () => {
-		const { ui, editor, focused, shown, press } = createDialogs();
+		const { ui, shown, press } = createDialogs();
 		const { overlay, close, focus } = await showOverlay(ui);
 		const first = ui.confirm("First?", "one");
 		vi.advanceTimersByTime(QUIET_MS);
@@ -567,15 +583,25 @@ describe("InteractiveMode extension dialogs", () => {
 		press("x");
 		expect(overlay.keys).toEqual(["x"]);
 
-		// The TUI gives the focus back to the editor, which had it before the overlay and is off screen now.
+		// The dialog gets the focus, not the editor, which had it before the overlay and is off screen now.
 		close();
-		expect(focused() === editor).toBe(true);
-		press(ENTER);
 		expect(shown()).toContain("First?");
+		press(ENTER);
 		expect(await settled(first)).toBe("pending");
 		vi.advanceTimersByTime(QUIET_MS);
 		press(ENTER);
 		expect(await settled(first)).toBe(true);
+	});
+
+	it("gives the keys to the dialog on screen when an extension gives them to nothing", async () => {
+		const { ui, press } = createDialogs();
+		const asked = ui.confirm("Push?", "git push");
+		const { overlay, unfocus } = await showOverlay(ui);
+		unfocus({ target: null });
+		vi.advanceTimersByTime(QUIET_MS);
+		press(ENTER);
+		expect(await settled(asked)).toBe(true);
+		expect(overlay.keys).toEqual([]);
 	});
 
 	it("answers a dialog at once when it lost the focus to an overlay that closed a while ago", async () => {
@@ -709,5 +735,175 @@ describe("InteractiveMode extension dialogs", () => {
 		expect(shown()).toBeUndefined();
 		void ui.confirm("Next?", "three");
 		expect(shown()).toContain("Next?");
+	});
+
+	describe.each<TuiMode>(["regular", "fullscreen"])("the keyboard after something left the %s screen", (tuiMode) => {
+		const RISKY = { authorization: true };
+
+		it.each(["overlay", ...(tuiMode === "fullscreen" ? ["transcript search"] : [])])(
+			"goes to an old overlay after a question over which the %s came and went",
+			async (between) => {
+				const { ui, focused, press } = createDialogs(tuiMode);
+				const old = await showOverlay(ui);
+				const asked = ui.confirm("Push?", "git push", RISKY);
+				const dialog = focused();
+				if (between === "overlay") {
+					(await showOverlay(ui)).close();
+				} else {
+					setKeybindings(new KeybindingsManager({ "tui.altScreen.search": "ctrl+f" }));
+					press(CTRL_F);
+					expect(focused()).not.toBe(dialog);
+					press(ESCAPE);
+				}
+				vi.advanceTimersByTime(QUIET_MS);
+				press(ESCAPE);
+				expect(await settled(asked)).toBe(false);
+				press("x");
+				expect(old.overlay.keys).toEqual(["x"]);
+			},
+		);
+
+		it("goes to the question after an overlay that was opened from another one", async () => {
+			const { ui, shown, press } = createDialogs(tuiMode);
+			const below = await showOverlay(ui);
+			const above = await showOverlay(ui);
+			const asked = ui.confirm("Push?", "git push", RISKY);
+			above.focus();
+			press("a");
+			above.close();
+			expect(shown()).toContain("Push?");
+			// Typed for the overlay.
+			press(ENTER);
+			expect(await settled(asked)).toBe("pending");
+			vi.advanceTimersByTime(QUIET_MS);
+			press(ESCAPE);
+			expect(await settled(asked)).toBe(false);
+			press("b");
+			expect(above.overlay.keys).toEqual(["a"]);
+			expect(below.overlay.keys).toEqual(["b"]);
+		});
+
+		it("goes to the question after an overlay that no longer fits, but not with a key typed for it", async () => {
+			const { ui, shown, press } = createDialogs(tuiMode);
+			const asked = ui.confirm("Push?", "git push", RISKY);
+			let fits = true;
+			const { overlay } = await showOverlay(ui, { visible: () => fits });
+			press("a");
+			vi.advanceTimersByTime(QUIET_MS);
+			fits = false;
+			press(ENTER);
+			expect(await settled(asked)).toBe("pending");
+			expect(overlay.keys).toEqual(["a"]);
+			expect(shown()).toContain("Push?");
+			vi.advanceTimersByTime(QUIET_MS);
+			press(ENTER);
+			expect(await settled(asked)).toBe(false);
+		});
+
+		it.each(["a timeout", "an abort"])("stays in an overlay when the question ends by %s", async (end) => {
+			const { ui, editor, focused, press } = createDialogs(tuiMode);
+			const open = new AbortController();
+			const options = end === "an abort" ? { signal: open.signal } : { timeout: 2000 };
+			const asked = ui.confirm("Push?", "git push", { ...RISKY, ...options });
+			const later = await showOverlay(ui);
+			press("a");
+			if (end === "an abort") open.abort();
+			else await vi.advanceTimersByTimeAsync(2000);
+			expect(await settled(asked)).toBe(false);
+			press("b");
+			expect(later.overlay.keys).toEqual(["a", "b"]);
+			later.close();
+			expect(focused() === editor).toBe(true);
+		});
+
+		it.each(["a screen of an extension", "a selector"])("stays in an overlay when %s ends", async (what) => {
+			const { mode, ui, editor, editorContainer, focused, press } = createDialogs(tuiMode);
+			let end = () => {};
+			if (what === "a selector") {
+				mode.showSelector((done) => {
+					end = done;
+					const selector = new KeyRecorder();
+					return { component: selector, focus: selector };
+				});
+			} else {
+				void ui.custom<void>((_tui, _theme, _keybindings, done) => {
+					end = () => done();
+					return new KeyRecorder();
+				});
+				await vi.advanceTimersByTimeAsync(0);
+			}
+			const later = await showOverlay(ui);
+			end();
+			expect(editorContainer.children[0] === editor).toBe(true);
+			press("a");
+			expect(later.overlay.keys).toEqual(["a"]);
+			later.close();
+			expect(focused() === editor).toBe(true);
+		});
+
+		it.each(["a question", "a selector"])("goes back to the overlay that %s interrupted", async (what) => {
+			const { mode, ui, press } = createDialogs(tuiMode);
+			/** Shows what interrupts, and ends it. */
+			const interrupt = async () => {
+				if (what === "a selector") {
+					let end = () => {};
+					mode.showSelector((done) => {
+						end = done;
+						const selector = new KeyRecorder();
+						return { component: selector, focus: selector };
+					});
+					end();
+					return;
+				}
+				const asked = [ui.confirm("Push?", "git push", RISKY), ui.confirm("Again?", "git push", RISKY)];
+				for (const answer of asked) {
+					vi.advanceTimersByTime(QUIET_MS);
+					press(ESCAPE);
+					expect(await settled(answer)).toBe(false);
+				}
+			};
+			const lower = await showOverlay(ui);
+			const upper = await showOverlay(ui);
+			const passive = await showOverlay(ui, { nonCapturing: true });
+			passive.focus();
+			await interrupt();
+			press("a");
+			expect(passive.overlay.keys).toEqual(["a"]);
+
+			// As a click does, without bringing it to the front.
+			mode.ui.setFocus(lower.overlay);
+			await interrupt();
+			press("b");
+			expect(lower.overlay.keys).toEqual(["b"]);
+			expect(upper.overlay.keys).toEqual([]);
+		});
+
+		it("goes to the editor from an overlay that was opened during a question", async () => {
+			const { ui, editor, focused, press } = createDialogs(tuiMode);
+			const asked = ui.confirm("Push?", "git push", RISKY);
+			const passive = await showOverlay(ui, { nonCapturing: true });
+			vi.advanceTimersByTime(QUIET_MS);
+			press(ESCAPE);
+			expect(await settled(asked)).toBe(false);
+			passive.focus();
+			press("a");
+			expect(passive.overlay.keys).toEqual(["a"]);
+			passive.unfocus();
+			expect(focused() === editor).toBe(true);
+		});
+
+		it.each(["before", "during"])("leaves out an overlay that was unfocused %s the question", async (when) => {
+			const { ui, editor, focused, press } = createDialogs(tuiMode);
+			const { overlay, unfocus } = await showOverlay(ui);
+			if (when === "before") unfocus();
+			const asked = ui.confirm("Push?", "git push", RISKY);
+			if (when === "during") unfocus();
+			vi.advanceTimersByTime(QUIET_MS);
+			press(ESCAPE);
+			expect(await settled(asked)).toBe(false);
+			press("x");
+			expect(focused() === editor).toBe(true);
+			expect(overlay.keys).toEqual([]);
+		});
 	});
 });
