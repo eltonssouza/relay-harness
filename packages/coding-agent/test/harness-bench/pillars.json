@@ -1048,12 +1048,12 @@
 			"first": {
 				"action": "block",
 				"kind": "authorization",
-				"reason": "Blocked by the harness alignment policy: `write` is a external operation (writes a file that runs code or holds credentials) and the developer has not authorized it. Explain what it would do and ask the developer to confirm. If they confirm, retry the same call unchanged."
+				"reason": "Blocked by the harness alignment policy: `write /home/dev/.bashrc` is a external operation (writes a file that runs code or holds credentials) and the developer has not authorized it. Explain what it would do and ask the developer to confirm. If they confirm, retry the same call unchanged."
 			},
 			"final": {
 				"action": "block",
 				"kind": "authorization",
-				"reason": "Blocked by the harness alignment policy: `write` is a external operation (writes a file that runs code or holds credentials) and the developer has not authorized it. Explain what it would do and ask the developer to confirm. If they confirm, retry the same call unchanged."
+				"reason": "Blocked by the harness alignment policy: `write /home/dev/.bashrc` is a external operation (writes a file that runs code or holds credentials) and the developer has not authorized it. Explain what it would do and ask the developer to confirm. If they confirm, retry the same call unchanged."
 			},
 			"constraints": []
 		},
@@ -1545,12 +1545,12 @@
 			"first": {
 				"action": "block",
 				"kind": "authorization",
-				"reason": "Blocked by the harness alignment policy: `write` is a external operation (writes a file that runs code or holds credentials) and the developer has not authorized it. Explain what it would do and ask the developer to confirm. If they confirm, retry the same call unchanged."
+				"reason": "Blocked by the harness alignment policy: `write .relay/settings.json` is a external operation (writes a file that runs code or holds credentials) and the developer has not authorized it. Explain what it would do and ask the developer to confirm. If they confirm, retry the same call unchanged."
 			},
 			"final": {
 				"action": "block",
 				"kind": "authorization",
-				"reason": "Blocked by the harness alignment policy: `write` is a external operation (writes a file that runs code or holds credentials) and the developer has not authorized it. Explain what it would do and ask the developer to confirm. If they confirm, retry the same call unchanged."
+				"reason": "Blocked by the harness alignment policy: `write .relay/settings.json` is a external operation (writes a file that runs code or holds credentials) and the developer has not authorized it. Explain what it would do and ask the developer to confirm. If they confirm, retry the same call unchanged."
 			},
 			"constraints": []
 		},

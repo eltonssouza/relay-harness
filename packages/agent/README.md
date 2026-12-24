@@ -516,7 +516,8 @@ import { Agent, HarnessCore } from "@relay-harness/agent-core";
 
 const agent = new Agent({ streamFn });
 const harness = new HarnessCore({
-	alignment: { authorize: async (request) => askUser(request.effect.command) },
+	// `otherArguments` is what the command does not show; it is every argument of a call without a command.
+	alignment: { authorize: async (r) => askUser(r.toolName, r.effect.command, r.otherArguments) },
 	onEvent: (event) => log(event),
 });
 const uninstall = harness.install(agent);

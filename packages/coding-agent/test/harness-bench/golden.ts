@@ -156,7 +156,7 @@ const EDGE_COMMANDS = [
 	"npx jest -t 'parses dates'",
 ];
 
-interface GoldenEntry {
+export interface GoldenEntry {
 	command: string;
 	verifyCommands?: string[];
 	kind: string;

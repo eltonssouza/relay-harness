@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionFactory } from "../../src/core/extensions/types.ts";
 import { loadSkillsFromDir, type Skill } from "../../src/core/skills.ts";
 import type { NormalizedBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
+import { createCodemodeExtension } from "../../src/extensions/codemode/index.ts";
 import subagentsExtension from "../../src/extensions/subagents/index.ts";
 import { DEFAULT_SUBAGENT_LIMITS, Limiter, SubagentSlot, subagentLimits } from "../../src/extensions/subagents/tool.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "../utilities.ts";
@@ -208,6 +209,31 @@ describe("subagents", () => {
 
 		expect(getUserTexts(harness).some((text) => text.includes("[harness:evidence] Completion check"))).toBe(true);
 		expect(harness.session.harnessCore.core.engine.pendingChanges()).toEqual(["src/a.ts"]);
+	});
+
+	it("counts a subagent's changes once when a script starts it", async () => {
+		const harness = await setup(
+			{ writer: definition("writer", "Write", "You are writer.") },
+			{},
+			{ extension: createCodemodeExtension() },
+		);
+		await harness.session.bindExtensions({});
+		harness.session.setActiveToolsByName(["agent", "codemode"]);
+		const brief = { subagent_type: "writer", description: "Fix", prompt: "Fix src/a.ts" };
+		harness.setResponses([
+			fauxAssistantMessage(
+				fauxToolCall("codemode", { code: `return await tools.agent(${JSON.stringify(brief)});` }),
+			),
+			fauxAssistantMessage(fauxToolCall("write", { path: "src/a.ts", content: "export const a = 1;\n" })),
+			fauxAssistantMessage("Fixed src/a.ts."),
+			fauxAssistantMessage("I have not run a check."),
+		]);
+
+		await harness.session.prompt("Fix the bug in src/a.ts");
+
+		expect(JSON.stringify(getToolResult(harness, "codemode").content)).toContain("Fixed src/a.ts.");
+		const { engine } = harness.session.harnessCore.core;
+		expect(engine.latestReport()).toMatchObject({ mutations: 1, changedPaths: ["src/a.ts"] });
 	});
 
 	it("stops delegating at the depth limit", async () => {

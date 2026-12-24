@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { TypeScriptHarnessEngine } from "@relay-harness/agent-core";
+import { type AgentToolCall, TypeScriptHarnessEngine } from "@relay-harness/agent-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { processFileArguments } from "../src/cli/file-processor.ts";
 import { buildInitialMessage } from "../src/cli/initial-message.ts";
@@ -17,8 +17,8 @@ async function pushAfter(message: string): Promise<string> {
 	const engine = new TypeScriptHarnessEngine({ verifyCommands: [], workspace: { cwd: process.cwd() } });
 	engine.beginRequest(message);
 	engine.observeDeveloperMessage(message, 1, false);
-	const effect = engine.classify({ type: "toolCall", id: "1", name: "bash", arguments: { command: "git push" } });
-	return (await engine.check("bash", effect)).action;
+	const push: AgentToolCall = { type: "toolCall", id: "1", name: "bash", arguments: { command: "git push" } };
+	return (await engine.check(push, engine.classify(push))).action;
 }
 
 describe("@file arguments", () => {
