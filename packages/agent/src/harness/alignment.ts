@@ -563,8 +563,24 @@ export type Authorizer = (
  * `index.ts`. Both are lowercase with `/` separators.
  */
 function namesPath(request: string, path: string): boolean {
-	const escaped = path.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	return new RegExp(`(?<![\\p{L}\\p{N}_./-])${escaped}(?![\\p{L}\\p{N}_-]|[/.][\\p{L}\\p{N}_])`, "u").test(request);
+	const name = path.toLowerCase();
+	for (let start = request.indexOf(name); start !== -1; start = request.indexOf(name, start + 1)) {
+		const end = start + name.length;
+		if (splitsCharacter(request, start) || splitsCharacter(request, end)) continue;
+		PATH_START.lastIndex = start;
+		PATH_END.lastIndex = end;
+		if (PATH_START.test(request) && PATH_END.test(request)) return true;
+	}
+	return false;
+}
+
+/** Where a path can start and end in a request. The path is not part of an expression: a long one is too large. */
+const PATH_START = /(?<![\p{L}\p{N}_./-])/uy;
+const PATH_END = /(?![\p{L}\p{N}_-]|[/.][\p{L}\p{N}_])/uy;
+
+/** Whether `index` is between the two halves of a character outside the basic plane. */
+function splitsCharacter(text: string, index: number): boolean {
+	return /^[\ud800-\udbff][\udc00-\udfff]$/.test(text.slice(Math.max(0, index - 1), index + 1));
 }
 
 /**

@@ -106,36 +106,53 @@ export type RiskyOperation =
 	| "move-out"
 	| "inline-code";
 
+/**
+ * A program and one of the options that may follow it. They are read in a loop, not by a repeated
+ * group: a group is read again for each program among the options, and throws on millions of them.
+ */
+interface Invocation {
+	program: RegExp;
+	option: RegExp;
+}
+
 interface CommandRule {
+	/** What the command contains. With `after`, what follows the program and any number of its options. */
 	pattern: RegExp;
+	after?: Invocation;
 	kind: "destructive" | "external";
 	reason: string;
 	operation: RiskyOperation;
 }
 
 /** `git` with its global options (`-C dir`, `--no-pager`, `--git-dir=x`) before the subcommand. */
-const GIT = String.raw`\bgit(?:\s+-[Cc]\s+\S+|\s+--[\w-]+(?:=\S+)?)*`;
-const git = (rest: string) => new RegExp(`${GIT}\\s+${rest}`);
+const GIT: Invocation = { program: /\bgit/g, option: /\s+-[Cc]\s+\S+|\s+--[\w-]+(?:=\S+)?/y };
+const git = (rest: string) => ({ after: GIT, pattern: new RegExp(`\\s+${rest}`, "y") });
+/** The programs that change permissions and owners, with their options (`-v`). */
+const CHMOD: Invocation = { program: /\b(?:chmod|chown|chgrp)/g, option: /\s+-\S+/y };
 
 /**
  * Command patterns for effects that require authorization. Ordered: the first match wins, so
  * the force-push rule precedes the plain push rule.
+ *
+ * A model writes the commands, so no pattern may take long on any of them: parts that can match the
+ * same text are not put side by side (`\s+(?!\s)[^\n]*`), and `(?=(...))\1` keeps the first match of a
+ * part. `harness-commands.test.ts` compares such patterns with their plain form.
  */
 const COMMAND_RULES: CommandRule[] = [
 	{
-		pattern: git(String.raw`push\b[^\n;&|]*(?:\s--force\b|\s-f\b|\s--force-with-lease\b|\s\+\S)`),
+		...git(String.raw`push\b[^\n;&|]*(?:\s--force\b|\s-f\b|\s--force-with-lease\b|\s\+\S)`),
 		kind: "destructive",
 		reason: "force push rewrites remote history",
 		operation: "git-force-push",
 	},
 	{
-		pattern: git(String.raw`reset\s+[^\n;&|]*--hard\b`),
+		...git(String.raw`reset\s+(?!\s)[^\n;&|]*--hard\b`),
 		kind: "destructive",
 		reason: "git reset --hard discards uncommitted work",
 		operation: "git-reset",
 	},
 	{
-		pattern: git(String.raw`clean\s+[^\n;&|]*-[a-zA-Z]*f`),
+		...git(String.raw`clean\s+(?!\s)[^\n;&|]*-[a-zA-Z]*f`),
 		kind: "destructive",
 		reason: "git clean -f deletes untracked files",
 		operation: "git-discard",
@@ -143,7 +160,7 @@ const COMMAND_RULES: CommandRule[] = [
 	{
 		// Paths after `--`, `.`, or `--force`: `git checkout HEAD -- .`, `git checkout -- src`, `git checkout -f main`.
 		// A plain branch switch (`git checkout main`, `git checkout -b x`) keeps local changes and does not ask.
-		pattern: git(
+		...git(
 			String.raw`checkout\b(?:[^\n;&|]*?\s--\s+[^\s;&|]|[^\n;&|]*?\s(?:-f|--force)(?=\s|$)|(?:[^\n;&|]*?\s)?\.(?=\s|$))`,
 		),
 		kind: "destructive",
@@ -152,45 +169,43 @@ const COMMAND_RULES: CommandRule[] = [
 	},
 	{
 		// Every restore touches the working tree unless it only unstages (`--staged` without `--worktree`).
-		pattern: git(
-			String.raw`restore\b(?:(?![^\n;&|]*\s(?:--staged|-S)(?=\s|$))|(?=[^\n;&|]*\s(?:--worktree|-W)(?=\s|$)))`,
-		),
+		...git(String.raw`restore\b(?:(?![^\n;&|]*\s(?:--staged|-S)(?=\s|$))|(?=[^\n;&|]*\s(?:--worktree|-W)(?=\s|$)))`),
 		kind: "destructive",
 		reason: "git restore overwrites uncommitted changes in the working tree",
 		operation: "git-discard",
 	},
 	{
-		pattern: git(String.raw`stash\s+(?:drop|clear)\b`),
+		...git(String.raw`stash\s+(?:drop|clear)\b`),
 		kind: "destructive",
 		reason: "git stash drop/clear deletes stashed work",
 		operation: "git-discard",
 	},
 	{
-		pattern: git(String.raw`branch\s+[^\n;&|]*-D\b`),
+		...git(String.raw`branch\s+(?!\s)[^\n;&|]*-D\b`),
 		kind: "destructive",
 		reason: "git branch -D deletes an unmerged branch",
 		operation: "git-branch-delete",
 	},
 	{
-		pattern: git(String.raw`(?:filter-branch|filter-repo)\b`),
+		...git(String.raw`(?:filter-branch|filter-repo)\b`),
 		kind: "destructive",
 		reason: "history rewrite",
 		operation: "git-history",
 	},
 	{
-		pattern: git(String.raw`rebase\b(?!\s+--(?:continue|abort|skip|quit)\b)`),
+		...git(String.raw`rebase\b(?!\s+--(?:continue|abort|skip|quit)\b)`),
 		kind: "destructive",
 		reason: "rebase rewrites history",
 		operation: "git-rebase",
 	},
 	{
-		pattern: /\brm\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)\b/,
+		pattern: /\brm\s+(?:-[a-qs-zA-QS-Z]*[rR][a-zA-Z]*|--recursive)\b/,
 		kind: "destructive",
 		reason: "recursive delete",
 		operation: "delete",
 	},
 	{
-		pattern: /\brm\s+(?:-[a-zA-Z]*f[a-zA-Z]*|--force)\b/,
+		pattern: /\brm\s+(?:-[a-eg-zA-Z]*f[a-zA-Z]*|--force)\b/,
 		kind: "destructive",
 		reason: "forced delete",
 		operation: "delete",
@@ -203,10 +218,10 @@ const COMMAND_RULES: CommandRule[] = [
 		operation: "delete",
 	},
 	{ pattern: /\b(?:rmdir|rd)\s+\/s\b/i, kind: "destructive", reason: "recursive delete", operation: "delete" },
-	{ pattern: /\bdel\s+[^\n;&|]*\/s\b/i, kind: "destructive", reason: "recursive delete", operation: "delete" },
+	{ pattern: /\bdel\s+(?!\s)[^\n;&|]*\/s\b/i, kind: "destructive", reason: "recursive delete", operation: "delete" },
 	{
 		// `rm notes.txt` deletes one named file; `rm src/*.ts` deletes whatever the glob matches.
-		pattern: /\b(?:rm|del|erase|Remove-Item)\s[^\n;&|]*?[^\s;&|]*[*?]/i,
+		pattern: /\b(?:rm|del|erase|Remove-Item)\s[^\n;&|]*[*?]/i,
 		kind: "destructive",
 		reason: "deletes the files a wildcard matches",
 		operation: "delete",
@@ -225,7 +240,8 @@ const COMMAND_RULES: CommandRule[] = [
 		operation: "delete",
 	},
 	{
-		pattern: /\b(?:chmod|chown|chgrp)\s+(?:-\S+\s+)*-[a-zA-Z]*R/,
+		after: CHMOD,
+		pattern: /\s+-[a-zA-Z]*R/y,
 		kind: "destructive",
 		reason: "recursive permission or ownership change",
 		operation: "permission",
@@ -255,7 +271,7 @@ const COMMAND_RULES: CommandRule[] = [
 		reason: "runs downloaded code",
 		operation: "download-exec",
 	},
-	{ pattern: git(String.raw`push\b`), kind: "external", reason: "git push changes the remote", operation: "git-push" },
+	{ ...git(String.raw`push\b`), kind: "external", reason: "git push changes the remote", operation: "git-push" },
 	{
 		pattern: /\b(?:npm|pnpm|yarn|bun)\s+publish\b/,
 		kind: "external",
@@ -291,7 +307,7 @@ const COMMAND_RULES: CommandRule[] = [
 	{ pattern: /\bdocker\s+push\b/, kind: "external", reason: "image push", operation: "docker-push" },
 	{
 		pattern:
-			/\bdocker\s+(?:(?:system|volume|container|image|network|builder)\s+prune|volume\s+rm)\b|\bdocker(?:\s+|-)compose\b[^\n;&|]*\sdown\b[^\n;&|]*\s(?:-v|--volumes)\b/,
+			/\bdocker\s+(?:(?:system|volume|container|image|network|builder)\s+prune|volume\s+rm)\b|\bdocker(?:\s+|-)compose\b(?:(?=([^\n;&|]*?\sdown\b))\1|[^\n;&|]*\ndown\b)[^\n;&|]*\s(?:-v|--volumes)\b/,
 		kind: "destructive",
 		reason: "docker deletes containers, images or volumes",
 		operation: "docker-delete",
@@ -325,12 +341,32 @@ const COMMAND_RULES: CommandRule[] = [
 	},
 	{
 		pattern:
-			/(?:^|[\s;&|(])(?:\.\/|\S*\/)?[\w.-]*(?:deploy|rollout|publish)[\w.-]*\.(?:sh|bash|ps1|py|js|mjs|ts)\b(?![^\n;&|]*--dry-run)/,
+			/(?:^|[\s;&|(/])(?=([\w.-]*?(?:deploy|rollout|publish)))\1(?=([\w.-]*\.(?:sh|bash|ps1|py|js|mjs|ts)\b))\2(?![^\n;&|]*--dry-run)/,
 		kind: "external",
 		reason: "runs a script named like a deployment",
 		operation: "deploy",
 	},
 ];
+
+/** Whether a command has what a rule looks for. */
+function matchesRule({ pattern, after }: CommandRule, command: string): boolean {
+	if (!after) return pattern.test(command);
+	const { program, option } = after;
+	program.lastIndex = 0;
+	while (program.test(command)) {
+		let end = program.lastIndex;
+		for (;;) {
+			pattern.lastIndex = end;
+			if (pattern.test(command)) return true;
+			option.lastIndex = end;
+			if (!option.test(command)) break;
+			end = option.lastIndex;
+		}
+		// A program among these options has the same options after it, so it is not read again.
+		program.lastIndex = end;
+	}
+	return false;
+}
 
 /** Interpreters that run code given on the command line. */
 const INLINE_INTERPRETERS = new Set([
@@ -459,6 +495,12 @@ const WRAPPERS = new Set([
 	"corepack",
 ]);
 
+/** The words from the first one that is not an option. */
+function skipOptions(words: readonly string[]): string[] {
+	const first = words.findIndex((word) => !word.startsWith("-"));
+	return first === -1 ? [] : words.slice(first);
+}
+
 /** Words that look like a runner but carry only environment or flags. */
 function stripWrappers(argv: readonly string[]): string[] {
 	let words = [...argv];
@@ -470,8 +512,7 @@ function stripWrappers(argv: readonly string[]): string[] {
 		}
 		const name = programName(first);
 		if (WRAPPERS.has(name)) {
-			words = words.slice(1);
-			while (words.length > 0 && words[0].startsWith("-")) words = words.slice(1);
+			words = skipOptions(words.slice(1));
 			continue;
 		}
 		if ((name === "pnpm" || name === "yarn" || name === "bun") && (words[1] === "exec" || words[1] === "dlx")) {
@@ -479,8 +520,7 @@ function stripWrappers(argv: readonly string[]): string[] {
 			continue;
 		}
 		if (name === "npm" && words[1] === "exec") {
-			words = words.slice(2);
-			while (words.length > 0 && words[0].startsWith("-")) words = words.slice(1);
+			words = skipOptions(words.slice(2));
 			continue;
 		}
 		break;
@@ -544,7 +584,7 @@ function isCheckCommand(argv: readonly string[]): boolean {
 		}
 		return false;
 	}
-	const subcommands = SUBCOMMAND_CHECKS[name];
+	const subcommands = Object.hasOwn(SUBCOMMAND_CHECKS, name) ? SUBCOMMAND_CHECKS[name] : undefined;
 	if (subcommands) {
 		if (name === "make" || name === "gmake") {
 			const targets = args.filter((arg) => !arg.startsWith("-") && !arg.includes("="));
@@ -561,35 +601,33 @@ function isCheckCommand(argv: readonly string[]): boolean {
 	return CHECK_SCRIPTS.has(name.replace(/\.(?:sh|bash)$/, "")) && /\.(?:sh|bash)$/.test(words[0]);
 }
 
+/** The slashes at the end of a path. */
+const TRAILING_SLASHES = /(?<!\/)\/+$/;
+
 /**
- * Directory a command runs in after the `cd` commands before it, relative to the workspace, or
- * undefined when a `cd` leaves the workspace.
+ * Directory the next command runs in after `command` ran in `base`, relative to the workspace. Once
+ * a `cd` leaves the workspace it is undefined, for the rest of the command line too.
  */
-function workingDirectory(commands: readonly ShellCommand[], index: number): string | undefined {
-	let base = "";
-	for (let position = 0; position < index; position++) {
-		const argv = commands[position].argv;
-		if ((programName(argv[0]) === "cd" || programName(argv[0]) === "pushd") && argv[1]) {
-			const target = argv[1].replace(/\\/g, "/");
-			if (target.startsWith("/")) base = target.replace(/\/+$/, "");
-			else if (target === ".." || target.startsWith("../") || target.startsWith("~")) return undefined;
-			else base = [base, target.replace(/^\.\//, "").replace(/\/+$/, "")].filter(Boolean).join("/");
-		}
-	}
-	return base;
+function directoryAfter(base: string | undefined, { argv }: ShellCommand): string | undefined {
+	if (base === undefined || !argv[1] || !["cd", "pushd"].includes(programName(argv[0]))) return base;
+	const target = argv[1].replace(/\\/g, "/");
+	if (target.startsWith("/")) return target.replace(TRAILING_SLASHES, "");
+	if (target === ".." || target.startsWith("../") || target.startsWith("~")) return undefined;
+	const directory = target.replace(/^\.\//, "").replace(TRAILING_SLASHES, "");
+	return base && directory ? `${base}/${directory}` : base || directory;
 }
 
 /** Directories a check covers, from `cd`, `--prefix`, `-C`, `--workspace <path>` and `-p <tsconfig>`. */
 function checkScope(commands: readonly ShellCommand[], index: number): string[] | undefined {
 	const normalize = (value: string): string | undefined => {
-		let path = value.replace(/\\/g, "/").replace(/\/+$/, "");
+		let path = value.replace(/\\/g, "/").replace(TRAILING_SLASHES, "");
 		if (path === "" || path === "." || path === ".." || path.startsWith("../") || path.startsWith("~"))
 			return undefined;
 		path = path.replace(/^\.\//, "");
 		return path.includes("/") || path.startsWith("/") ? path : undefined;
 	};
 	const scope: string[] = [];
-	const base = workingDirectory(commands, index);
+	const base = commands.slice(0, index).reduce(directoryAfter, "");
 	if (base === undefined) return undefined;
 	if (base) scope.push(base);
 	const args = commands[index].argv;
@@ -746,7 +784,7 @@ function remoteCopyEffect(
 export function riskyOperations(command: string, context: ClassifyContext = {}): RiskyOperation[] {
 	const operations = new Set<RiskyOperation>();
 	for (const rule of COMMAND_RULES) {
-		if (rule.pattern.test(command)) operations.add(rule.operation);
+		if (matchesRule(rule, command)) operations.add(rule.operation);
 	}
 	const commands = parseShell(command);
 	if (inlineCodeEffect(commands)) operations.add("inline-code");
@@ -809,7 +847,7 @@ export function deletionTargets(command: string): string[] | undefined {
 			const path = word
 				.replace(/\\/g, "/")
 				.replace(/^(?:\.\/)+/, "")
-				.replace(/(.)\/+$/, "$1");
+				.replace(/((?<!\/)\/|[^/\n\r\u2028\u2029])\/+$/, "$1");
 			const unsafe =
 				path === "" ||
 				path === "." ||
@@ -888,11 +926,33 @@ function commandWrites(argv: readonly string[], outputs: readonly string[]): str
 function inWorkspace(path: string, context: ClassifyContext): boolean {
 	const text = path.replace(/\\/g, "/");
 	if (text.startsWith("/dev/") || text === "~" || text.startsWith("~/")) return false;
-	if (!/^(?:\/|[A-Za-z]:\/)/.test(text)) return true;
+	return !ABSOLUTE_PATH.test(text) || absoluteInWorkspace(text, context);
+}
+
+/** An absolute path with `/` separators. */
+const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:\/)/;
+
+function absoluteInWorkspace(text: string, context: ClassifyContext): boolean {
 	// A workspace can itself live in a temporary directory; its files are still the project's.
 	if (context.cwd && isWithin(text, context.cwd)) return true;
 	if (isTemporary(text, context)) return false;
 	return !context.cwd;
+}
+
+/** `inWorkspace` for paths under a `directory`, which is read once and not again for each path. */
+function inWorkspaceUnder(directory: string, context: ClassifyContext): (path: string) => boolean {
+	const start = `${directory}/`;
+	if (start.startsWith("/dev/") || start.startsWith("~/")) return () => false;
+	if (!ABSOLUTE_PATH.test(start)) return () => true;
+	const parts = normalizePath(start).split("/");
+	// The path is compared with these directories only, so the parts of a longer one do not matter,
+	// except that each `..` of the path drops one.
+	const roots = [...TEMP_ROOTS, context.cwd ?? "", context.tempDir ?? ""];
+	const compared = 1 + Math.max(...roots.map((root) => root.split(/[\\/]/).length));
+	return (path) => {
+		const dropped = path.split("..").length - 1;
+		return absoluteInWorkspace(`${parts.slice(0, compared + dropped).join("/")}/${path}`, context);
+	};
 }
 
 /**
@@ -906,21 +966,24 @@ function shellWrites(
 ): { paths: string[]; last: number } | undefined {
 	const paths: string[] = [];
 	let last = -1;
+	let directory: string | undefined = "";
 	commands.forEach((command, index) => {
+		const base = directory;
+		directory = directoryAfter(base, command);
 		if (isCheckCommand(command.argv)) return;
 		// `npm test | tee log.txt` keeps the check's output; it does not edit the project.
 		if (index > 0 && commands[index - 1].next === "|" && isCheckCommand(commands[index - 1].argv)) return;
 		const written = commandWrites(command.argv, command.outputs);
 		if (!written) return;
-		const base = workingDirectory(commands, index);
-		const kept: string[] = [];
+		const underBase = base ? inWorkspaceUnder(base, context) : undefined;
+		const before = paths.length;
 		for (const path of written) {
-			const resolved = base && !/^(?:\/|[A-Za-z]:[\\/]|~)/.test(path) ? `${base}/${path}` : path;
-			if (inWorkspace(resolved, context)) kept.push(resolved);
+			if (underBase && !/^(?:\/|[A-Za-z]:[\\/]|~)/.test(path)) {
+				if (underBase(path)) paths.push(`${base}/${path}`);
+			} else if (inWorkspace(path, context)) paths.push(path);
 		}
 		// Named files that are all outside the workspace change nothing it holds.
-		if (written.length > 0 && kept.length === 0) return;
-		paths.push(...kept);
+		if (written.length > 0 && paths.length === before) return;
 		last = index;
 	});
 	return last >= 0 ? { paths, last } : undefined;
@@ -937,7 +1000,7 @@ export function classifyCommand(
 	context: ClassifyContext = {},
 ): Omit<ToolEffect, "paths"> {
 	for (const rule of COMMAND_RULES) {
-		if (rule.pattern.test(command)) return { kind: rule.kind, command, reason: rule.reason };
+		if (matchesRule(rule, command)) return { kind: rule.kind, command, reason: rule.reason };
 	}
 	const commands = parseShell(command);
 	const risky = inlineCodeEffect(commands) ?? remoteCopyEffect(commands) ?? moveOutEffect(commands, context);
@@ -998,7 +1061,7 @@ const TEMP_ROOTS = ["/tmp/", "/var/tmp/", "/private/tmp/", "/private/var/folders
 
 /** A path in a form that compares equal for the same file: normalized, and lowercase with a drive letter, as Windows paths are case-insensitive. */
 function comparablePath(path: string): string {
-	const normalized = normalizePath(path.replace(/\\/g, "/").replace(/\/+$/, ""));
+	const normalized = normalizePath(path.replace(/\\/g, "/").replace(TRAILING_SLASHES, ""));
 	return /^[A-Za-z]:\//.test(normalized) ? normalized.toLowerCase() : normalized;
 }
 

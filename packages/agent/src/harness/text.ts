@@ -35,14 +35,67 @@ export function isDeveloperMessage(message: AgentMessage): boolean {
 }
 
 /**
+ * `text` with each tagged block replaced by a space, as this replacement does:
+ *
+ *   text.replace(/<([A-Za-z][\w-]*)\b[^>]*>[\s\S]*?<\/\1>/g, " ")
+ *
+ * That expression searches the rest of the text again for every tag that is never closed. This
+ * reads the text about once: it first notes where each name is closed for the last time, so an
+ * opening tag knows at once whether a closing tag follows. `harness-text.test.ts` compares the two.
+ */
+function dropTaggedBlocks(text: string): string {
+	// The names that have a closing tag, as a tree with one character per edge, because a tag may also
+	// close under a shorter name: `<a-b>x</a>` is a block. The key of an edge is its node and character.
+	const edges = new Map<number, number>();
+	const edgeKey = (node: number, position: number) => node * 128 + text.charCodeAt(position);
+	/** Per node, where the name that ends there is closed for the last time, or -1. */
+	const lastClosing = [-1];
+	for (const { 0: tag, index } of text.matchAll(/<\/[A-Za-z][\w-]*>/g)) {
+		let node = 0;
+		for (let position = index + 2; position < index + tag.length - 1; position++) {
+			const key = edgeKey(node, position);
+			let child = edges.get(key);
+			if (child === undefined) {
+				child = lastClosing.push(-1) - 1;
+				edges.set(key, child);
+			}
+			node = child;
+		}
+		lastClosing[node] = index;
+	}
+
+	const wordBoundary = /\b/y;
+	let result = "";
+	/** Where the text not yet in `result` starts. */
+	let rest = 0;
+	/** Just after the first `>` that follows `open`. */
+	let bodyStart = 0;
+	for (let open = text.indexOf("<"); open !== -1; open = text.indexOf("<", Math.max(open + 1, rest))) {
+		if (bodyStart <= open) bodyStart = text.indexOf(">", open) + 1;
+		if (bodyStart === 0) break;
+		// The longest name that is closed after this tag.
+		let nameEnd = -1;
+		let node: number | undefined = 0;
+		for (let position = open + 1; text.charCodeAt(position) < 128; position++) {
+			node = edges.get(edgeKey(node, position));
+			if (node === undefined) break;
+			wordBoundary.lastIndex = position + 1;
+			if (lastClosing[node] >= bodyStart && wordBoundary.test(text)) nameEnd = position + 1;
+		}
+		if (nameEnd === -1) continue;
+		const closingTag = `</${text.slice(open + 1, nameEnd)}>`;
+		result += `${text.slice(rest, open)} `;
+		rest = text.indexOf(closingTag, bodyStart) + closingTag.length;
+	}
+	return result + text.slice(rest);
+}
+
+/**
  * Developer-authored prose of a message: drops fenced code and XML-like blocks such as expanded
  * skills (`<skill>`) or attached files (`<file>`), whose wording is not the developer's instruction.
  */
 export function developerProse(text: string): string {
-	return text
-		.replace(/```[\s\S]*?```/g, " ")
-		.replace(/<([A-Za-z][\w-]*)\b[^>]*>[\s\S]*?<\/\1>/g, " ")
-		.trim();
+	return dropTaggedBlocks(text.replace(/```[\s\S]*?```/g, " ")).trim();
 }
 
 /** Word boundaries that also hold around accented letters, which `\b` treats as non-word characters. */

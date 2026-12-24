@@ -850,7 +850,6 @@ Response:
   "command": "get_harness_state",
   "success": true,
   "data": {
-    "engine": "rust",
     "pillars": {"alignment": true, "evidence": true, "context": true},
     "constraints": [{"id": "c1", "text": "Never edit the tests.", "source": "message", "timestamp": 1733234567890}],
     "corrections": [],
@@ -864,7 +863,7 @@ Response:
 }
 ```
 
-`latestReport`, `pendingChanges`, and `contextStats` are absent when their pillar is disabled or has nothing to report. `engine` is `typescript` when `RELAY_HARNESS_ENGINE=typescript` is set.
+`latestReport`, `pendingChanges`, and `contextStats` are absent when their pillar is disabled or has nothing to report.
 
 ### harness_forget
 

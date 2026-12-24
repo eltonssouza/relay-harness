@@ -1,7 +1,7 @@
 /**
- * The decisions of the three pillars behind one interface, so the Rust engine
- * (`@relay-harness/agent-core/harness-wasm`) can stand in for the TypeScript pillars. `HarnessCore`
- * keeps the agent wiring, events and workspace measurements; an engine keeps the pillars' state.
+ * The decisions of the three pillars behind one interface, so an integrator can replace the
+ * pillars. `HarnessCore` keeps the agent wiring, events and workspace measurements; an engine keeps
+ * the pillars' state.
  */
 
 import type { AgentMessage, AgentToolCall } from "../types.ts";
@@ -69,7 +69,7 @@ export interface HarnessEngine {
 
 export type HarnessEngineFactory = (options: HarnessEngineOptions) => HarnessEngine;
 
-/** The pillars as TypeScript classes, the reference the Rust engine is checked against. */
+/** The pillars of this package: `AlignmentPolicy`, `EvidenceLedger` and `ContextWindowPolicy`. */
 export class TypeScriptHarnessEngine implements HarnessEngine {
 	readonly alignment?: AlignmentPolicy;
 	readonly evidence?: EvidenceLedger;

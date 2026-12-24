@@ -149,7 +149,6 @@ const FIXTURES: Fixtures = {
 		steer: { disposition: "queued" },
 		switch_session: { cancelled: false },
 		get_harness_state: {
-			engine: "rust",
 			pillars: { alignment: true, evidence: true, context: true },
 			constraints: [
 				{ id: "c1", text: "Never edit the tests." },
@@ -402,7 +401,6 @@ describe("the desktop screen", () => {
 		expect(await panel.locator("h3", { hasText: "Evidence" }).locator(".chip").textContent()).toBe("unverified");
 		expect(await panel.textContent()).toContain("src/parser.ts");
 		expect(await panel.textContent()).toContain("12 in 2 batches");
-		expect(await panel.textContent()).toContain("Harness engine: rust");
 
 		await panel.getByRole("button", { name: "Forget constraint c1" }).click();
 		await expect.poll(sent).toContainEqual(expect.objectContaining({ type: "harness_forget", constraintId: "c1" }));

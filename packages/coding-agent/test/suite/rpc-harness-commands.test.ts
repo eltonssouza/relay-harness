@@ -112,11 +112,10 @@ describe("RPC harness, session and settings commands", () => {
 			const data = state.data as {
 				constraints: Array<{ id: string; text: string }>;
 				verifyCommands: string[];
-				engine: string;
 			};
 			expect(data.constraints.map((constraint) => constraint.text)).toEqual(["Never edit the tests."]);
 			expect(data.verifyCommands).toEqual(["npm test"]);
-			expect(data.engine).toBe("rust");
+			expect(data).not.toHaveProperty("engine");
 
 			expect((await request({ type: "harness_forget", constraintId: data.constraints[0].id })).data).toEqual({
 				removed: true,

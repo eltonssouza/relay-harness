@@ -14,25 +14,14 @@ import {
 	HarnessCore,
 	type HarnessCoreEvent,
 	type ToolEffect,
-	TypeScriptHarnessEngine,
 } from "@relay-harness/agent-core";
-import { createHarnessWasmEngine } from "@relay-harness/agent-core/harness-wasm";
 import type { ExtensionMode, ExtensionUIContext, ToolAnnotations } from "./extensions/index.ts";
 import type { SessionManager } from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { createGitWorkspaceProbe } from "./workspace-probe.ts";
 
-/**
- * The engine that runs the pillars: the Rust engine (WebAssembly) unless `RELAY_HARNESS_ENGINE` is
- * `typescript`, which keeps the TypeScript pillars for one release as a fallback.
- */
-function harnessEngine() {
-	return process.env.RELAY_HARNESS_ENGINE === "typescript" ? undefined : createHarnessWasmEngine;
-}
-
 /** The harness state of a session as data, for `/harness`-like views outside the terminal (RPC). */
 export interface HarnessSnapshot {
-	engine: "rust" | "typescript";
 	pillars: { alignment: boolean; evidence: boolean; context: boolean };
 	constraints: DeveloperConstraint[];
 	corrections: DeveloperCorrection[];
@@ -138,7 +127,6 @@ export class CodingHarnessCore {
 			workspace: { cwd: options.cwd, home: homedir(), tempDir: tmpdir() },
 			classifyEffect: (toolCall) => annotatedEffect(toolCall, options.getToolAnnotations(toolCall.name)),
 			onEvent: (event) => this.handleEvent(event, getUI),
-			engine: harnessEngine(),
 		});
 
 		const { engine } = this.core;
@@ -210,7 +198,6 @@ export class CodingHarnessCore {
 		const pending = engine.pendingChanges();
 		const stats = engine.contextStats();
 		return {
-			engine: engine instanceof TypeScriptHarnessEngine ? "typescript" : "rust",
 			pillars: { ...engine.pillars },
 			constraints: [...engine.constraints()],
 			corrections: [...engine.corrections()],
