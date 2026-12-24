@@ -1,7 +1,7 @@
 /**
- * The decisions of the three pillars behind one interface, so the Rust engine
- * (`@relay-harness/agent-core/harness-wasm`) can stand in for the TypeScript pillars. `HarnessCore`
- * keeps the agent wiring, events and workspace measurements; an engine keeps the pillars' state.
+ * The decisions of the three pillars behind one interface, so an integrator can replace the
+ * pillars. `HarnessCore` keeps the agent wiring, events and workspace measurements; an engine keeps
+ * the pillars' state.
  */
 
 import type { AgentMessage, AgentToolCall } from "../types.ts";
@@ -42,7 +42,8 @@ export interface HarnessEngine {
 	beginRequest(text: string): void;
 	observeDeveloperMessage(text: string, timestamp: number, afterAgentWork: boolean): void;
 	promptGuidelines(): readonly string[];
-	check(toolName: string, effect: ToolEffect, signal?: AbortSignal): Promise<AlignmentDecision>;
+	/** Whether a call may run. `toolCall` carries the validated arguments, which an approval is bound to. */
+	check(toolCall: AgentToolCall, effect: ToolEffect, signal?: AbortSignal): Promise<AlignmentDecision>;
 	/** The evidence clock when a call starts, for {@link recordToolOutcome}; undefined without the evidence pillar. */
 	beginToolCall(): number | undefined;
 	recordToolOutcome(effect: ToolEffect, isError: boolean, output?: string, startedAt?: number): void;
@@ -69,7 +70,7 @@ export interface HarnessEngine {
 
 export type HarnessEngineFactory = (options: HarnessEngineOptions) => HarnessEngine;
 
-/** The pillars as TypeScript classes, the reference the Rust engine is checked against. */
+/** The pillars of this package: `AlignmentPolicy`, `EvidenceLedger` and `ContextWindowPolicy`. */
 export class TypeScriptHarnessEngine implements HarnessEngine {
 	readonly alignment?: AlignmentPolicy;
 	readonly evidence?: EvidenceLedger;
@@ -81,7 +82,7 @@ export class TypeScriptHarnessEngine implements HarnessEngine {
 		this.options = options;
 		const cwd = options.workspace.cwd;
 		if (options.alignment !== false) {
-			const alignment = new AlignmentPolicy(options.alignment);
+			const alignment = new AlignmentPolicy({ ...options.alignment, workspace: options.workspace });
 			alignment.constraints.onChange = () => options.onLearningsChange?.();
 			alignment.onCorrection = () => options.onLearningsChange?.();
 			this.alignment = alignment;
@@ -114,8 +115,9 @@ export class TypeScriptHarnessEngine implements HarnessEngine {
 		return this.alignment ? PAIR_PROGRAMMING_GUIDELINES : [];
 	}
 
-	async check(toolName: string, effect: ToolEffect, signal?: AbortSignal): Promise<AlignmentDecision> {
-		return this.alignment ? this.alignment.check(toolName, effect, signal) : { action: "allow" };
+	async check(toolCall: AgentToolCall, effect: ToolEffect, signal?: AbortSignal): Promise<AlignmentDecision> {
+		if (!this.alignment) return { action: "allow" };
+		return this.alignment.check(toolCall.name, effect, signal, toolCall.arguments);
 	}
 
 	beginToolCall(): number | undefined {

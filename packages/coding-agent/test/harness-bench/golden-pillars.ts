@@ -1,7 +1,7 @@
 /**
- * Reference results of the alignment and evidence pillars from the TypeScript harness, for other
- * implementations to match: `crates/harness-core/tests/fixtures/pillars.json`, checked by
- * `crates/harness-core/tests/pillars.rs`. Written with the classifications by `npm run harness:golden`.
+ * Reference results of the harness pillars, in `pillars.json`: alignment decisions, texts read as
+ * the developer's, completion reports, elided context and the rendered state. `golden.test.ts`
+ * checks them. Written with the classifications by `npm run harness:golden`.
  */
 
 import { readFileSync } from "node:fs";
@@ -25,9 +25,7 @@ import {
 } from "@relay-harness/agent-core";
 import { ALIGNMENT_CASES, type AlignmentCase, COMPLETION_SCENARIOS, CONSTRAINT_CASES, INTENT_CASES } from "./corpus.ts";
 
-export const PILLARS_FILE = fileURLToPath(
-	new URL("../../../../crates/harness-core/tests/fixtures/pillars.json", import.meta.url),
-);
+export const PILLARS_FILE = fileURLToPath(new URL("./pillars.json", import.meta.url));
 
 const WORKSPACE = { cwd: "/work/app", home: "/home/dev" };
 

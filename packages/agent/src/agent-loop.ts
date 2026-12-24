@@ -832,7 +832,11 @@ async function executePreparedToolCall(
 			signal,
 			(partialResult) => {
 				if (!acceptingUpdates) return;
-				updateEvents.push(Promise.resolve(onUpdate(partialResult)));
+				const sent = Promise.resolve(onUpdate(partialResult));
+				// Nobody waits for the update until the tool ends, and Node reports a rejection that nobody
+				// handles. The error is not lost: `Promise.all` below throws it.
+				sent.catch(() => {});
+				updateEvents.push(sent);
 			},
 		);
 		acceptingUpdates = false;

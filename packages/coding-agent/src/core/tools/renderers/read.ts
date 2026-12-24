@@ -12,9 +12,8 @@ import { Text } from "@relay-harness/tui";
 import { getReadmePath } from "../../../config.ts";
 import { keyHint, keyText } from "../../../modes/interactive/components/keybinding-hints.ts";
 import { getLanguageFromPath, highlightCode, type Theme } from "../../../modes/interactive/theme/theme.ts";
-import { stripAnsi } from "../../../utils/ansi.ts";
 import { formatPathRelativeToCwdOrAbsolute } from "../../../utils/paths.ts";
-import { sanitizeBinaryOutput } from "../../../utils/shell.ts";
+import { singleLineText } from "../../../utils/untrusted-text.ts";
 import type { ToolDefinition, ToolRenderResultOptions } from "../../extensions/types.ts";
 import { resolveToCwd } from "../path-utils.ts";
 import type { ReadToolDetails } from "../read.ts";
@@ -32,10 +31,11 @@ function formatReadLineRange(args: ReadRenderArgs | undefined, theme: Theme): st
 	if (args?.offset == null && args?.limit == null) return "";
 	const startLine = args.offset ?? 1;
 	const endLine = args.limit != null ? startLine + args.limit - 1 : "";
-	return theme.fg("warning", `:${startLine}${endLine ? `-${endLine}` : ""}`);
+	return theme.fg("warning", singleLineText(`:${startLine}${endLine ? `-${endLine}` : ""}`));
 }
 function formatReadCall(args: ReadRenderArgs | undefined, theme: Theme, cwd: string): string {
-	const pathDisplay = renderToolPath(str(args?.file_path ?? args?.path), theme, cwd);
+	const path = str(args?.file_path ?? args?.path);
+	const pathDisplay = renderToolPath(path && singleLineText(path), theme, cwd);
 	return `${theme.fg("toolTitle", theme.bold("read"))} ${pathDisplay}${formatReadLineRange(args, theme)}`;
 }
 function trimTrailingEmptyLines(lines: string[]): string[] {
@@ -93,9 +93,9 @@ function getCompactReadClassification(
  * is shown without control sequences and on one line.
  */
 export function formatSkillLabel(name: string, theme: Theme): string {
-	// The helpers keep tabs, line breaks and the C1 controls, which some terminals act on.
-	const plainName = sanitizeBinaryOutput(stripAnsi(name)).replace(/[\t\n\r\x7f-\x9f\u2028\u2029]+/g, " ");
-	return theme.fg("customMessageLabel", `\x1b[1m[skill]\x1b[22m `) + theme.fg("customMessageText", plainName);
+	return (
+		theme.fg("customMessageLabel", `\x1b[1m[skill]\x1b[22m `) + theme.fg("customMessageText", singleLineText(name))
+	);
 }
 function formatCompactReadCall(
 	classification: CompactReadClassification,
@@ -110,7 +110,7 @@ function formatCompactReadCall(
 	return (
 		theme.fg("toolTitle", theme.bold(`read ${classification.kind}`)) +
 		" " +
-		theme.fg("accent", classification.label) +
+		theme.fg("accent", singleLineText(classification.label)) +
 		formatReadLineRange(args, theme) +
 		expandHint
 	);

@@ -1,3 +1,5 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { resetCapabilitiesCache, setCapabilities, Text, type TUI, type TuiMouseEvent } from "@relay-harness/tui";
 import { Type } from "typebox";
@@ -291,6 +293,180 @@ describe("ToolExecutionComponent parity", () => {
 		const rendered = stripAnsi(component.render(120).join("\n"));
 		expect(rendered).toContain("read src/example.ts");
 		expect(rendered).not.toContain("src/example.ts:");
+	});
+
+	test("shows a read file without its control characters, and leaves the result as it is", async () => {
+		const directory = mkdtempSync(join(tmpdir(), "relay-read-"));
+		try {
+			const content = "a\x1b]52;c;SGk=\x07b\x1b[2Jc\x9d0;t\x9cd\x7f\te\nlast";
+			writeFileSync(join(directory, "notes.txt"), content);
+			const definition = createReadToolDefinition(directory);
+			const result = await createReadTool(directory).execute("read", { path: "notes.txt" });
+			// What the model receives.
+			expect(result.content).toEqual([{ type: "text", text: content }]);
+
+			const component = new ToolExecutionComponent(
+				"read",
+				"tool-read-controls",
+				{ path: "notes\x1b]52;c;SGk=\x07\x9d.txt\n  fake line", offset: "1\x1b[2J\nfake offset" },
+				{},
+				definition,
+				createFakeTui(),
+				directory,
+			);
+			component.updateResult({ ...result, details: undefined, isError: false }, false);
+			component.setExpanded(true);
+			const rendered = component.render(120).join("\n");
+			const lines = stripAnsi(rendered)
+				.split("\n")
+				.map((line) => line.trim())
+				.filter((line) => line !== "");
+			expect(lines).toEqual(["read notes .txt   fake line:1 fake offset", "abc0;td   e", "last"]);
+			expect(rendered).not.toMatch(/\x1b\]52|\x1b\[2J|[\x07\x7f-\x9f]/);
+			expect(result.content).toEqual([{ type: "text", text: content }]);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	});
+
+	test("shows the collapsed read of an instruction file on one line without control characters", () => {
+		const component = new ToolExecutionComponent(
+			"read",
+			"tool-read-label",
+			{ path: "a\x1b]52;c;SGk=\x07\x9d\nfake line/AGENTS.md" },
+			{},
+			createReadToolDefinition(process.cwd()),
+			createFakeTui(),
+			process.cwd(),
+		);
+		const rendered = component.render(120).join("\n");
+		expect(stripAnsi(rendered)).toMatch(/read resource a fake line[\\/]AGENTS\.md/);
+		expect(rendered).not.toMatch(/\x1b\]52|[\x07\x7f-\x9f]/);
+	});
+
+	describe("text of a tool call and its result", () => {
+		/** What terminals act on, except the colors Relay adds. */
+		const controls = /\x1b(?!\[[\d;]*m)|[\x00-\x09\x0b-\x1a\x1c-\x1f\x7f-\x9f]/;
+		const unsafe = "a\x1b]52;c;SGk=\x07b\x1b[2Jc\x9d0;t\x9cd\x7f\x08e\rf\n  g: h";
+
+		function render(
+			toolName: string,
+			args: unknown,
+			definition: ToolDefinition<any, any> | undefined,
+			expanded: boolean,
+		) {
+			const component = new ToolExecutionComponent(
+				toolName,
+				"tool-text",
+				args,
+				{},
+				definition,
+				createFakeTui(),
+				process.cwd(),
+			);
+			component.setExpanded(expanded);
+			return component;
+		}
+		const plainLines = (rendered: string) =>
+			stripAnsi(rendered)
+				.split("\n")
+				.map((line) => line.trimEnd())
+				.filter((line) => line !== "");
+
+		test.each([
+			[
+				false,
+				[
+					' custom_tool abc 0;t d e f   g: h=1 text="a\\u001b]52;c;SGk=\\u0007b\\u001b[2Jc 0;t d \\be\\rf\\n  g: h" list=["x 0;...',
+				],
+			],
+			[
+				true,
+				[
+					" custom_tool",
+					"   abc 0;t d e f   g: h: 1",
+					"   text: abc0;tdef",
+					"       g: h",
+					"   list: [",
+					'       "x0;ty"',
+					"     ]",
+				],
+			],
+		])("shows generic arguments without control characters or added lines, expanded: %s", (expanded, lines) => {
+			const args = { [unsafe]: 1, text: unsafe, list: ["x\x9d0;t\x9cy"] };
+			const rendered = render("custom_tool", args, createBaseToolDefinition(), expanded).render(200).join("\n");
+			expect(rendered).not.toMatch(controls);
+			expect(plainLines(rendered)).toEqual(lines);
+			expect(rendered).toContain(theme.getFgAnsi("muted"));
+		});
+
+		test.each([
+			[false, true],
+			[true, true],
+			[false, false],
+			[true, false],
+		])(
+			"shows a read path that is no valid file URL without control characters, expanded: %s, links: %s",
+			(expanded, hyperlinks) => {
+				setCapabilities({ images: null, trueColor: true, hyperlinks });
+				const component = render(
+					"read",
+					{ path: `file:///%2F${unsafe}` },
+					createReadToolDefinition(process.cwd()),
+					expanded,
+				);
+				const rendered = component.render(200).join("\n");
+				expect(rendered).not.toMatch(controls);
+				expect(plainLines(rendered)[0]).toMatch(/^ read/);
+				expect(rendered).toContain("file:///%2Fa");
+			},
+		);
+
+		test.each(["x.constructor", "x.__proto__"])("shows a read of %s with its own renderer", (path) => {
+			const component = render("read", { path }, createReadToolDefinition(process.cwd()), true);
+			const content = [{ type: "text", text: "one\ttwo\x7f\x9d\n\n" }];
+			component.updateResult({ content, details: undefined, isError: false }, false);
+			const rendered = component.render(120).join("\n");
+			// The fallback would keep the tab.
+			expect(plainLines(rendered)).toEqual([` read ${path}`, " one   two"]);
+			expect(rendered).not.toMatch(controls);
+		});
+
+		test("shows the result of every tool without control characters, and leaves the result as it is", () => {
+			const component = render("custom_tool", {}, createBaseToolDefinition(), true);
+			const content = [{ type: "text", text: unsafe }];
+			component.updateResult({ content, isError: false }, false);
+			const rendered = component.render(120).join("\n");
+			expect(rendered).not.toMatch(controls);
+			expect(plainLines(rendered)).toEqual([" custom_tool", " abc0;tdef", "   g: h"]);
+			expect(rendered).toContain(theme.getFgAnsi("toolOutput"));
+			expect(content).toEqual([{ type: "text", text: unsafe }]);
+		});
+
+		// On a Kitty terminal, the image component shows the type of an image it cannot convert.
+		test.each([
+			[null, " [Image: [image/abc 0;t d e f   g: h]]"],
+			["kitty", "[Image: [image/abc 0;t d e f   g: h] 800x600]"],
+		] as const)(
+			"shows the type of an image without control characters or added lines, images: %s",
+			(images, line) => {
+				setCapabilities({ images, trueColor: true, hyperlinks: false });
+				const component = render("custom_tool", {}, createBaseToolDefinition(), true);
+				const content = [{ type: "image", data: "AAAA", mimeType: `image/${unsafe}` }];
+				component.updateResult({ content, isError: false }, false);
+				const rendered = component.render(120).join("\n");
+				expect(rendered).not.toMatch(controls);
+				expect(plainLines(rendered)).toEqual([" custom_tool", line]);
+				expect(content[0].mimeType).toBe(`image/${unsafe}`);
+			},
+		);
+
+		test("shows the name and arguments of a tool that is not registered without control characters", () => {
+			const component = render(`gone${unsafe}`, { text: "x\x9d0;t\x9cy\x7f" }, undefined, false);
+			const rendered = component.render(120).join("\n");
+			expect(rendered).not.toMatch(controls);
+			expect(plainLines(rendered)).toEqual([" goneabc 0;t d e f   g: h", " {", '   "text": "x0;ty"', " }"]);
+		});
 	});
 
 	test("inherits missing built-in result renderer slot from the built-in tool", () => {

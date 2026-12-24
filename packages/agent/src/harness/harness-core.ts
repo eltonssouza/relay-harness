@@ -57,6 +57,13 @@ function writtenPaths(effect: ToolEffect): string[] {
 	return [...(effect.kind === "write" ? effect.paths : []), ...(effect.writes ?? [])];
 }
 
+/** A tool call between {@link HarnessCore.toolCallStarted} and {@link HarnessCore.toolCallEnded}. */
+interface RunningToolCall {
+	effect: ToolEffect;
+	/** When it started, so a check run in parallel with an edit does not cover it. */
+	startedAt: number | undefined;
+}
+
 /** One tool call a delegated agent ran: its effect, whether it failed, and its text output. */
 export interface DelegatedOutcome {
 	effect: ToolEffect;
@@ -88,10 +95,7 @@ export interface HarnessCoreOptions {
 	workspace?: ClassifyContext;
 	/** Observer for pillar decisions, for UI, logs, and telemetry. Must not throw. */
 	onEvent?: (event: HarnessCoreEvent) => void;
-	/**
-	 * The engine that runs the pillars. Default: the TypeScript pillars. The Rust engine is
-	 * `createHarnessWasmEngine` from `@relay-harness/agent-core/harness-wasm`.
-	 */
+	/** The engine that runs the pillars. Default: {@link TypeScriptHarnessEngine}. */
 	engine?: HarnessEngineFactory;
 }
 
@@ -104,6 +108,9 @@ export class HarnessCore {
 	onLearningsChange?: () => void;
 	private readonly onEvent?: (event: HarnessCoreEvent) => void;
 	private lastElidedResults = 0;
+	private readonly runningCalls = new Map<string, RunningToolCall>();
+	/** Settles when the workspace is measured for every call that started so far. */
+	private measuredStarts: Promise<void> = Promise.resolve();
 
 	constructor(options: HarnessCoreOptions = {}) {
 		this.onEvent = options.onEvent;
@@ -144,6 +151,8 @@ export class HarnessCore {
 	beginRequest(text: string): void {
 		this.engine.beginRequest(text);
 		this.slices?.beginRequest();
+		// The evidence clock restarts. A call that outlived its request started before every change of this one.
+		for (const running of this.runningCalls.values()) running.startedAt = -1;
 	}
 
 	/**
@@ -159,11 +168,37 @@ export class HarnessCore {
 		return this.engine.promptGuidelines();
 	}
 
-	/** Alignment check for a validated tool call. */
+	/**
+	 * A tool call starts, before its {@link beforeToolCall} check. Resolves once the workspace is measured,
+	 * so call it for every call a runtime makes, also one that no agent event reports, and end it with
+	 * {@link toolCallEnded}.
+	 */
+	async toolCallStarted(toolCall: AgentToolCall): Promise<void> {
+		const effect = this.classify(toolCall);
+		this.runningCalls.set(toolCall.id, { effect, startedAt: this.engine.beginToolCall() });
+		const { slices } = this;
+		if (!slices || !mayChangeFiles(effect)) return;
+		// One after the other: a call must not change files while the baseline of the first is measured.
+		const measured = this.measuredStarts.then(() => slices.beforeChange(toolCall.id, writtenPaths(effect)));
+		this.measuredStarts = measured.catch(() => undefined);
+		await measured;
+	}
+
+	/** A started tool call ended, or was blocked: record its outcome as evidence, once. */
+	async toolCallEnded(toolCallId: string, result: unknown, isError: boolean): Promise<void> {
+		const running = this.runningCalls.get(toolCallId);
+		if (!running) return;
+		this.runningCalls.delete(toolCallId);
+		const { effect, startedAt } = running;
+		this.engine.recordToolOutcome(effect, isError, resultText(result), startedAt);
+		if (mayChangeFiles(effect)) await this.slices?.afterChange(toolCallId, writtenPaths(effect), isError);
+	}
+
+	/** Alignment check for a tool call. Its arguments are the validated ones, which the tool runs with. */
 	async beforeToolCall(toolCall: AgentToolCall, signal?: AbortSignal): Promise<BeforeToolCallResult | undefined> {
 		if (!this.engine.pillars.alignment) return undefined;
 		const effect = this.classify(toolCall);
-		const decision: AlignmentDecision = await this.engine.check(toolCall.name, effect, signal);
+		const decision: AlignmentDecision = await this.engine.check(toolCall, effect, signal);
 		if (decision.action === "block") {
 			this.onEvent?.({
 				type: "tool_blocked",
@@ -258,9 +293,6 @@ export class HarnessCore {
 		const previousBeforeToolCall = agent.beforeToolCall;
 		const previousTransformContext = agent.transformContext;
 		const previousFinishTurn = agent.finishTurn;
-		const toolCalls = new Map<string, AgentToolCall>();
-		/** When each running call started, so a check run in parallel with an edit does not cover it. */
-		const startedAt = new Map<string, number>();
 		let awaitingRequest = false;
 		// A resumed conversation already contains the agent's work.
 		let agentHasResponded = agent.state.messages.some((message) => message.role === "assistant");
@@ -292,29 +324,16 @@ export class HarnessCore {
 					break;
 				}
 				case "tool_execution_start": {
-					const toolCall: AgentToolCall = {
+					await this.toolCallStarted({
 						type: "toolCall",
 						id: event.toolCallId,
 						name: event.toolName,
 						arguments: event.args ?? {},
-					};
-					toolCalls.set(event.toolCallId, toolCall);
-					const start = this.engine.beginToolCall();
-					if (start !== undefined) startedAt.set(event.toolCallId, start);
-					const effect = this.classify(toolCall);
-					if (mayChangeFiles(effect)) await this.slices?.beforeChange(toolCall.id, writtenPaths(effect));
+					});
 					break;
 				}
 				case "tool_execution_end": {
-					const toolCall = toolCalls.get(event.toolCallId);
-					const start = startedAt.get(event.toolCallId);
-					toolCalls.delete(event.toolCallId);
-					startedAt.delete(event.toolCallId);
-					if (!toolCall) break;
-					this.recordToolOutcome(toolCall, event.isError, resultText(event.result), start);
-					const effect = this.classify(toolCall);
-					if (mayChangeFiles(effect))
-						await this.slices?.afterChange(toolCall.id, writtenPaths(effect), event.isError);
+					await this.toolCallEnded(event.toolCallId, event.result, event.isError);
 					break;
 				}
 				case "agent_end": {
@@ -326,7 +345,8 @@ export class HarnessCore {
 		});
 
 		agent.beforeToolCall = async (context, signal) => {
-			const result = await this.beforeToolCall(context.toolCall, signal);
+			const args = context.args as AgentToolCall["arguments"];
+			const result = await this.beforeToolCall({ ...context.toolCall, arguments: args }, signal);
 			if (result?.block) return result;
 			return previousBeforeToolCall?.(context, signal);
 		};

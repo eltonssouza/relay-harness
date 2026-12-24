@@ -7,6 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import {
 	type Agent,
 	type AgentToolCall,
+	type AuthorizationRequest,
 	type CompletionReport,
 	type ContextPolicyStats,
 	type DeveloperConstraint,
@@ -14,25 +15,16 @@ import {
 	HarnessCore,
 	type HarnessCoreEvent,
 	type ToolEffect,
-	TypeScriptHarnessEngine,
 } from "@relay-harness/agent-core";
-import { createHarnessWasmEngine } from "@relay-harness/agent-core/harness-wasm";
+import { revealedText } from "../utils/untrusted-text.ts";
 import type { ExtensionMode, ExtensionUIContext, ToolAnnotations } from "./extensions/index.ts";
 import type { SessionManager } from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
+import { resolveToCwd } from "./tools/path-utils.ts";
 import { createGitWorkspaceProbe } from "./workspace-probe.ts";
-
-/**
- * The engine that runs the pillars: the Rust engine (WebAssembly) unless `RELAY_HARNESS_ENGINE` is
- * `typescript`, which keeps the TypeScript pillars for one release as a fallback.
- */
-function harnessEngine() {
-	return process.env.RELAY_HARNESS_ENGINE === "typescript" ? undefined : createHarnessWasmEngine;
-}
 
 /** The harness state of a session as data, for `/harness`-like views outside the terminal (RPC). */
 export interface HarnessSnapshot {
-	engine: "rust" | "typescript";
 	pillars: { alignment: boolean; evidence: boolean; context: boolean };
 	constraints: DeveloperConstraint[];
 	corrections: DeveloperCorrection[];
@@ -78,16 +70,149 @@ function annotatedEffect(toolCall: AgentToolCall, annotations: ToolAnnotations |
 	const paths = typeof path === "string" ? [path] : [];
 	if (annotations.readOnlyHint === true) return { kind: "read", paths };
 	if (annotations.destructiveHint === true) {
-		return { kind: "destructive", paths, reason: `the tool ${toolCall.name} declares that it is destructive` };
+		return {
+			kind: "destructive",
+			paths,
+			declared: true,
+			reason: `the tool ${toolCall.name} declares that it is destructive`,
+		};
 	}
 	if (annotations.readOnlyHint === false && annotations.openWorldHint === true) {
 		return {
 			kind: "external",
 			paths,
+			declared: true,
 			reason: `the tool ${toolCall.name} declares that it changes an external system`,
 		};
 	}
 	return undefined;
+}
+
+/**
+ * The path that `write` and `edit` use for their argument, or undefined for a file URL they reject: one of
+ * another host, or with a bad escape.
+ */
+function toolPath(path: string, cwd: string): string | undefined {
+	try {
+		return resolveToCwd(path, cwd);
+	} catch (error) {
+		if (error instanceof TypeError || error instanceof URIError) return undefined;
+		throw error;
+	}
+}
+
+/**
+ * Limits of a question on screen, so the answers stay in view: of each part, and of one text among the
+ * arguments. The notes about what is left out come on top.
+ */
+const QUESTION_LIMITS = { bytes: 4000, lines: 40, argumentBytes: 600 } as const;
+
+const count = (amount: number, unit: string) => `${amount.toLocaleString("en-US")} ${unit}${amount === 1 ? "" : "s"}`;
+
+function characterCount(text: string): number {
+	let characters = 0;
+	for (const _character of text) characters++;
+	return characters;
+}
+
+/** The length of the first of `characters` that take at most `bytes` and `breaks` line breaks on screen. */
+function fittingLength(characters: string[], bytes: number, breaks: number, onScreen: (text: string) => string) {
+	let length = 0;
+	for (const character of characters) {
+		bytes -= Buffer.byteLength(onScreen(character));
+		if (character === "\n") breaks--;
+		if (bytes < 0 || breaks < 0) break;
+		length += character.length;
+	}
+	return length;
+}
+
+/**
+ * Text the model or a server wrote, as a question shows it. A long one keeps its start and its end, around a
+ * note of what is between them in the original text, and `isCut` is true. `onScreen` writes each character on
+ * its own, so it can be measured before the cut.
+ */
+function questionText(
+	text: string,
+	bytes: number = QUESTION_LIMITS.bytes,
+	lines: number = QUESTION_LIMITS.lines,
+	onScreen = revealedText,
+): { shown: string; isCut: boolean } {
+	// Every character takes a byte or more, so no more than these can fit.
+	const first = Array.from(text.slice(0, bytes));
+	const last = Array.from(text.slice(-bytes)).reverse();
+	if (text.length <= bytes && fittingLength(first, bytes, lines - 1, onScreen) === text.length) {
+		return { shown: onScreen(text), isCut: false };
+	}
+	const start = fittingLength(first, bytes / 2, Math.floor(lines / 2), onScreen);
+	const end = text.length - fittingLength(last, bytes / 2, Math.ceil(lines / 2) - 1, onScreen);
+	const hidden = text.slice(start, end);
+	// A line break belongs to the line it ends.
+	const hiddenLines = hidden.replace(/\n$/, "").split("\n").length;
+	const size = `${count(characterCount(hidden), "character")} on ${count(hiddenLines, "line")}`;
+	return { shown: `${onScreen(text.slice(0, start))}…${size} not shown…${onScreen(text.slice(end))}`, isCut: true };
+}
+
+/** A string among the arguments, or the name of one. */
+function quotedText(text: string, bytes: number): string {
+	const escaped = (part: string) => revealedText(JSON.stringify(part).slice(1, -1));
+	return `"${questionText(text, bytes, Number.POSITIVE_INFINITY, escaped).shown}"`;
+}
+
+/**
+ * An argument as indented JSON, with at most `bytes` of each text. `room` holds the lines that are left: a
+ * structure takes one for each of its values first, and the structures among them share the rest, so a long
+ * or deep one does not push the names beside it out of the question.
+ */
+function argumentText(value: unknown, bytes: number, room: { lines: number }, indent = ""): string {
+	if (typeof value === "string") return quotedText(value, bytes);
+	if (value instanceof Date) return JSON.stringify(value);
+	// Not as JSON, which writes a number that is not finite as null.
+	if (value === null || typeof value !== "object") return String(value);
+	const isList = Array.isArray(value);
+	const [open, close] = isList ? "[]" : "{}";
+	const entries = Object.entries(value);
+	if (entries.length === 0) return open + close;
+	const notShown = (from: number) => {
+		const rest = isList ? value.slice(from) : Object.fromEntries(entries.slice(from));
+		const size = count(characterCount(JSON.stringify(rest)), "character");
+		return `…${count(entries.length - from, "value")} not shown (${size})…`;
+	};
+	// Two more lines are for the note and the closing bracket.
+	if (room.lines < 3) return open + notShown(0) + close;
+	const shown = entries.slice(0, room.lines - 2);
+	room.lines -= shown.length + 2;
+	const rows = shown.map(([name, item]) => {
+		const label = isList ? "" : `${quotedText(name, bytes)}: `;
+		return `${indent}  ${label}${argumentText(item, bytes, room, `${indent}  `)}`;
+	});
+	if (entries.length > shown.length) rows.push(`${indent}  ${notShown(shown.length)}`);
+	return `${open}\n${rows.join(",\n")}\n${indent}${close}`;
+}
+
+/** The arguments of a call. Each text gets the same limit, and a lower one when there are many. */
+function argumentsText(values: Record<string, unknown>): string {
+	let bytes: number = QUESTION_LIMITS.argumentBytes;
+	while (true) {
+		const text = argumentText(values, bytes, { lines: QUESTION_LIMITS.lines });
+		if (Buffer.byteLength(text) <= QUESTION_LIMITS.bytes || bytes <= 75) return text;
+		bytes /= 2;
+	}
+}
+
+/** What the developer reads before they allow a call: why it is risky, the tool and everything that will run. */
+export function authorizationQuestion({ toolName, effect, otherArguments, reasons }: AuthorizationRequest): string {
+	const command = effect.command ? questionText(effect.command) : undefined;
+	// The reason names only the first risky operation, and the others may be in the part that is not shown.
+	const reason = command?.isCut && reasons ? reasons.join("\n") : effect.reason;
+	return [
+		reason && questionText(reason).shown,
+		`Tool: ${questionText(toolName).shown}`,
+		command?.shown,
+		otherArguments && argumentsText(otherArguments),
+	]
+		.filter(Boolean)
+		.join("\n\n");
 }
 
 /** Harness core installed on a coding session, plus the latest observations for `/harness`. */
@@ -113,12 +238,11 @@ export class CodingHarnessCore {
 							const { ui, mode } = getUI();
 							// Nobody can be asked: the call stays blocked until the developer approves in chat.
 							if (!ui || (mode !== "tui" && mode !== "rpc")) return undefined;
-							return ui.confirm(
-								`Allow ${request.effect.kind} operation?`,
-								`${request.effect.reason ?? request.toolName}\n\n${request.effect.command ?? request.fingerprint}`,
-								// An abort closes the dialog; without it the run waits for an answer nobody needs.
-								{ signal },
-							);
+							// An abort closes the dialog; without it the run waits for an answer nobody needs.
+							return ui.confirm(`Allow ${request.effect.kind} operation?`, authorizationQuestion(request), {
+								signal,
+								authorization: true,
+							});
 						},
 					}
 				: false,
@@ -135,10 +259,14 @@ export class CodingHarnessCore {
 						}
 					: false,
 			verifyCommands: settings.verifyCommands,
-			workspace: { cwd: options.cwd, home: homedir(), tempDir: tmpdir() },
+			workspace: {
+				cwd: options.cwd,
+				home: homedir(),
+				tempDir: tmpdir(),
+				resolveToolPath: (path) => toolPath(path, options.cwd),
+			},
 			classifyEffect: (toolCall) => annotatedEffect(toolCall, options.getToolAnnotations(toolCall.name)),
 			onEvent: (event) => this.handleEvent(event, getUI),
-			engine: harnessEngine(),
 		});
 
 		const { engine } = this.core;
@@ -210,7 +338,6 @@ export class CodingHarnessCore {
 		const pending = engine.pendingChanges();
 		const stats = engine.contextStats();
 		return {
-			engine: engine instanceof TypeScriptHarnessEngine ? "typescript" : "rust",
 			pillars: { ...engine.pillars },
 			constraints: [...engine.constraints()],
 			corrections: [...engine.corrections()],

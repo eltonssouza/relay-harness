@@ -62,15 +62,18 @@ export interface VerificationRecord {
 	files?: string[];
 }
 
-/** Output of a test run that executed nothing: a green exit that proves nothing. */
+/**
+ * Output of a test run that executed nothing: a green exit that proves nothing. The space before a
+ * word stays on its line, so that many line breaks are not read again from each one.
+ */
 const EMPTY_RUN = [
 	/no test files? found/i,
 	/no tests? (?:found|ran|were run|were executed|to run|collected)/i,
 	/collected 0 items/i,
-	/^\s*Tests:\s+0 total/m,
-	/^\s*Test Suites:\s+0 total/m,
+	/^[^\S\n\r\u2028\u2029]*Tests:\s+0 total/m,
+	/^[^\S\n\r\u2028\u2029]*Test Suites:\s+0 total/m,
 	/^(?:#|ℹ)\s*tests\s+0\s*$/m,
-	/^\s*0 passing\b/m,
+	/^[^\S\n\r\u2028\u2029]*0 passing\b/m,
 	/\bRan 0 tests\b/,
 	/\b0 examples, 0 failures\b/,
 ];
@@ -195,40 +198,43 @@ function codeStem(path: string): string {
 		.toLowerCase();
 }
 
-/** Whether the workspace-relative or absolute `file` is in the scope directory `dir`. */
-function inScope(file: string, dir: string, cwd: string | undefined): boolean {
-	const scope = normalizePath(dir);
-	const absoluteFile = /^(?:\/|[A-Za-z]:\/)/.test(file);
-	const absoluteScope = /^(?:\/|[A-Za-z]:\/)/.test(scope);
-	if (absoluteFile === absoluteScope) return file === scope || file.startsWith(`${scope}/`);
-	if (absoluteFile) {
-		// The scope is relative to the workspace: compare it with the file's path inside the workspace.
+const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:\/)/;
+
+/** Whether the workspace-relative or absolute `file` is in one of the `scopes`; all paths are normalized. */
+function inScopes(file: string, scopes: readonly string[], cwd: string | undefined): boolean {
+	const isWithin = (path: string, directory: string) =>
+		path.startsWith(directory) && (path.length === directory.length || path[directory.length] === "/");
+	if (ABSOLUTE_PATH.test(file)) {
+		// A relative scope is relative to the workspace: compare it with the file's path inside the workspace.
 		const relative = cwd ? relativeToRoot(file, cwd) : undefined;
-		return relative !== undefined
-			? relative === scope || relative.startsWith(`${scope}/`)
-			: file.includes(`/${scope}/`);
+		return scopes.some((scope) => {
+			if (ABSOLUTE_PATH.test(scope)) return isWithin(file, scope);
+			return relative !== undefined ? isWithin(relative, scope) : file.includes(`/${scope}/`);
+		});
 	}
 	// A relative edit path against an absolute scope: some ancestor directory ends the scope.
-	const parts = file.split("/");
-	parts.pop();
-	for (let length = parts.length; length > 0; length--) {
-		if (scope.endsWith(`/${parts.slice(0, length).join("/")}`)) return true;
-	}
-	return false;
+	const slashes = [...file.matchAll(/\//g)].map((slash) => slash.index);
+	return scopes.some((scope) => {
+		if (!ABSOLUTE_PATH.test(scope)) return isWithin(file, scope);
+		return slashes.some((end) => scope[scope.length - end - 1] === "/" && scope.endsWith(file.slice(0, end)));
+	});
 }
 
 /**
- * Whether `check` covers a change of `path`: the path is in the check's scope (a check without scope
+ * Whether `check` covers a change of a path: the path is in the check's scope (a check without scope
  * covers the whole workspace) and, when the check named files, has the name of one of them.
- * `cd src && npm test` covers `src/a.ts`, not `packages/a/src/a.ts`.
+ * `cd src && npm test` covers `src/a.ts`, not `packages/a/src/a.ts`. One command can name many paths,
+ * so the check is read once for all changes.
  */
-function covers(check: VerificationRecord, path: string | undefined, cwd: string | undefined): boolean {
-	if (path === undefined) return true;
-	const file = normalizePath(path.replace(/\\/g, "/"));
-	if (check.scope && check.scope.length > 0 && !check.scope.some((dir) => inScope(file, dir, cwd))) return false;
-	if (!check.files) return true;
-	const stem = codeStem(file);
-	return check.files.some((named) => codeStem(named) === stem);
+function coverage(check: VerificationRecord, cwd: string | undefined): (path: string | undefined) => boolean {
+	const scopes = (check.scope ?? []).map(normalizePath);
+	const stems = check.files && new Set(check.files.map(codeStem));
+	return (path) => {
+		if (path === undefined) return true;
+		const file = normalizePath(path.replace(/\\/g, "/"));
+		if (scopes.length > 0 && !inScopes(file, scopes, cwd)) return false;
+		return !stems || stems.has(codeStem(file));
+	};
 }
 
 /** Whether a message ends by asking the developer something, so it is not a completion report. */
@@ -294,15 +300,16 @@ export class EvidenceLedger {
 				if (path !== undefined) this.changed.add(path);
 			}
 		};
-		if (isMutation(effect.kind) && !isError) record(effect.paths, endedAt);
+		const kind = effect.workspaceKind ?? effect.kind;
+		if (isMutation(kind) && !isError) record(effect.paths, endedAt);
 		// Files a shell command edited before its own check: the check can cover them, so they count from
 		// the command's start and the check from just after. A failed check still ran after the edit;
 		// any other failed command may not have reached it.
-		if (effect.writes && (!isError || effect.kind === "verify")) {
-			record(effect.writes, effect.kind === "verify" ? startedAt : endedAt);
+		if (effect.writes && (!isError || kind === "verify")) {
+			record(effect.writes, kind === "verify" ? startedAt : endedAt);
 		}
-		if (effect.kind === "execute" && !isError) this.opaqueEffects++;
-		if (effect.kind === "verify") {
+		if (kind === "execute" && !isError) this.opaqueEffects++;
+		if (kind === "verify") {
 			const command = effect.command ?? "";
 			const empty = !isError && EMPTY_RUN.some((pattern) => pattern.test(output));
 			this.verifications.push({
@@ -319,12 +326,12 @@ export class EvidenceLedger {
 
 	/** Changes no passing check covers, for the harness state reminder and the completion gate. */
 	private uncovered(): Change[] {
+		const passing = this.verifications
+			.filter((check) => check.passed)
+			.map((check) => ({ step: check.step, covers: coverage(check, this.cwd) }));
 		return this.changes.filter(
 			(change) =>
-				!change.documentation &&
-				!this.verifications.some(
-					(check) => check.passed && check.step > change.step && covers(check, change.path, this.cwd),
-				),
+				!change.documentation && !passing.some((check) => check.step > change.step && check.covers(change.path)),
 		);
 	}
 

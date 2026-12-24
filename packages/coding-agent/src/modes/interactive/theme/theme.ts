@@ -1089,7 +1089,8 @@ export function getLanguageFromPath(filePath: string): string | undefined {
 		hcl: "hcl",
 	};
 
-	return extToLang[ext];
+	// The extension comes from a file name: `constructor` is no language.
+	return Object.hasOwn(extToLang, ext) ? extToLang[ext] : undefined;
 }
 
 export function getMarkdownTheme(): MarkdownTheme {

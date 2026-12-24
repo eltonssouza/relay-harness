@@ -12,7 +12,8 @@
 import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { type AgentCatalog, type DefinitionSource, loadAgentCatalog } from "./definitions.ts";
+import { type AgentCatalog, type DefinitionSource, isJsonObject, loadAgentCatalog } from "./definitions.ts";
+import { findRouterData } from "./route.ts";
 
 export interface CatalogPin {
 	name: string;
@@ -41,17 +42,24 @@ export function catalogsDirectory(agentDir: string): string {
 	return join(agentDir, "agent-catalogs");
 }
 
-interface Marketplace {
-	plugins?: Array<{ name?: unknown; source?: unknown }>;
+function marketplaceFile(root: string): string {
+	return join(root, ".claude-plugin", "marketplace.json");
 }
 
-/** Definition sources of a catalog folder: one per package with an `agents/` folder inside the catalog. */
+/**
+ * Definition sources of a catalog folder: one per package with an `agents/` folder inside the catalog. Throws
+ * when `marketplace.json` cannot be read or has the wrong shape.
+ */
 export function marketplaceSources(root: string): DefinitionSource[] {
-	const file = join(root, ".claude-plugin", "marketplace.json");
+	const file = marketplaceFile(root);
 	if (!existsSync(file)) return [];
-	const marketplace = JSON.parse(readFileSync(file, "utf8")) as Marketplace;
+	const marketplace: unknown = JSON.parse(readFileSync(file, "utf8"));
+	const plugins = isJsonObject(marketplace) ? marketplace.plugins : undefined;
+	if (!Array.isArray(plugins) || !plugins.every(isJsonObject)) {
+		throw new Error("`plugins` in marketplace.json must be a list of objects");
+	}
 	const sources: DefinitionSource[] = [];
-	for (const plugin of marketplace.plugins ?? []) {
+	for (const plugin of plugins) {
 		if (typeof plugin.source !== "string") continue;
 		const packageRoot = resolve(root, plugin.source);
 		// A source outside the catalog is not part of what was installed.
@@ -62,7 +70,16 @@ export function marketplaceSources(root: string): DefinitionSource[] {
 	return sources;
 }
 
-/** Definition sources of every installed catalog, in name order. */
+/** Definition sources of a catalog folder, or one unreadable source that names an invalid `marketplace.json`. */
+function catalogSources(root: string): DefinitionSource[] {
+	try {
+		return marketplaceSources(root);
+	} catch (error) {
+		return [{ directory: marketplaceFile(root), unreadable: error instanceof Error ? error.message : String(error) }];
+	}
+}
+
+/** Definition sources of every installed catalog, in name order. An invalid catalog is one unreadable source. */
 export function installedCatalogSources(agentDir: string): DefinitionSource[] {
 	const directory = catalogsDirectory(agentDir);
 	if (!existsSync(directory)) return [];
@@ -70,7 +87,7 @@ export function installedCatalogSources(agentDir: string): DefinitionSource[] {
 		.filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
 		.map((entry) => entry.name)
 		.sort()
-		.flatMap((name) => marketplaceSources(join(directory, name)));
+		.flatMap((name) => catalogSources(join(directory, name)));
 }
 
 export function readInstallRecord(root: string): InstallRecord | undefined {
@@ -107,7 +124,8 @@ export interface InstallResult {
 
 /**
  * Install a catalog at its pinned commit, replacing an earlier install. A local copy with git
- * history must be at the pinned commit; one without history is installed as it is.
+ * history must be at the pinned commit; one without history is installed as it is. Throws, and leaves
+ * the earlier install, when a source of the new one cannot be used; a rejected definition does not count.
  */
 export function installCatalog(options: InstallOptions): InstallResult {
 	const pin = options.pin ?? GENERAL_AGENTS;
@@ -149,7 +167,12 @@ export function installCatalog(options: InstallOptions): InstallResult {
 			installedAt: new Date().toISOString(),
 		};
 		writeFileSync(join(tree, INSTALL_RECORD), `${JSON.stringify(record, null, "\t")}\n`);
-		const catalog = loadAgentCatalog(marketplaceSources(tree));
+		const definitions = catalogSources(tree);
+		const sources = [...definitions, ...findRouterData(definitions).unreadable];
+		const catalog = loadAgentCatalog(sources);
+		const unusable = catalog.rejected.find(({ filePath }) => sources.some(({ directory }) => directory === filePath));
+		// The staged copy is removed: name the file it came from.
+		if (unusable) throw new Error(`${unusable.filePath}: ${unusable.reason}`.replaceAll(tree, () => source));
 		if (catalog.agents.length === 0) throw new Error(`${source} has no agent definitions`);
 		rmSync(destination, { recursive: true, force: true, maxRetries: 5 });
 		mkdirSync(dirname(destination), { recursive: true });

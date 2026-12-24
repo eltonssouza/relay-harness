@@ -378,6 +378,7 @@ export class ExtensionRunner {
 		normalizeBuildSystemPromptOptions({ cwd: this.cwd });
 	private executeToolFn: ExtensionContextActions["executeTool"];
 	private getCallableToolsFn: () => readonly AgentTool[] = () => [];
+	private getExcludedToolsFn: () => readonly string[] = () => [];
 	private getHarnessConstraintsFn: () => readonly DeveloperConstraint[] = () => [];
 	private recordDelegatedEffectsFn: (outcomes: readonly DelegatedOutcome[]) => void = () => {};
 	/** Registered MCP servers already reported as unhandled. */
@@ -454,6 +455,7 @@ export class ExtensionRunner {
 			contextActions.getSystemPromptOptions ?? (() => normalizeBuildSystemPromptOptions({ cwd: this.cwd }));
 		this.executeToolFn = contextActions.executeTool;
 		this.getCallableToolsFn = contextActions.getCallableTools ?? (() => []);
+		this.getExcludedToolsFn = contextActions.getExcludedTools ?? (() => []);
 		this.getHarnessConstraintsFn = contextActions.getHarnessConstraints ?? (() => []);
 		this.recordDelegatedEffectsFn = contextActions.recordDelegatedEffects ?? (() => {});
 
@@ -992,6 +994,12 @@ export class ExtensionRunner {
 				value: () => {
 					runner.assertActive();
 					return runner.getSystemPromptOptionsFn();
+				},
+			},
+			excludedTools: {
+				value: () => {
+					runner.assertActive();
+					return runner.getExcludedToolsFn();
 				},
 			},
 			harnessConstraints: {

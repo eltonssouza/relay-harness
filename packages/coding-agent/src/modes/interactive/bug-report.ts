@@ -25,6 +25,8 @@ interface BugReportContext {
 	editorContainer: Container;
 	editor: EditorComponent;
 	keybindings: KeybindingsManager;
+	/** The rows a selector in the editor's place can take at `width`. */
+	selectorRows: (width: number) => number;
 	showStatus: (message: string) => void;
 	showError: (message: string) => void;
 }
@@ -216,6 +218,7 @@ function choose(
 		component = new ExtensionSelectorComponent(title, options, finish, () => finish(), {
 			tui: context.ui,
 			description,
+			maxRows: context.selectorRows,
 		});
 		showOverlay(context, component);
 	});

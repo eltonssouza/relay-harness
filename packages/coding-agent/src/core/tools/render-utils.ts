@@ -3,9 +3,8 @@ import { pathToFileURL } from "node:url";
 import type { ImageContent, TextContent } from "@relay-harness/ai";
 import { getCapabilities, getImageDimensions, hyperlink, imageFallback } from "@relay-harness/tui";
 import type { Theme } from "../../modes/interactive/theme/theme.ts";
-import { stripAnsi } from "../../utils/ansi.ts";
 import { resolvePath } from "../../utils/paths.ts";
-import { sanitizeBinaryOutput } from "../../utils/shell.ts";
+import { multiLineText, singleLineText } from "../../utils/untrusted-text.ts";
 
 export function shortenPath(path: unknown): string {
 	if (typeof path !== "string") return "";
@@ -45,13 +44,13 @@ export function getTextOutput(
 	const textBlocks = result.content.filter((c) => c.type === "text");
 	const imageBlocks = result.content.filter((c) => c.type === "image");
 
-	let output = textBlocks.map((c) => sanitizeBinaryOutput(stripAnsi(c.text || "")).replace(/\r/g, "")).join("\n");
+	let output = textBlocks.map((c) => multiLineText(c.text || "")).join("\n");
 
 	const caps = getCapabilities();
 	if (imageBlocks.length > 0 && (!caps.images || !showImages)) {
 		const imageIndicators = imageBlocks
 			.map((img) => {
-				const mimeType = img.mimeType ?? "image/unknown";
+				const mimeType = singleLineText(img.mimeType ?? "image/unknown");
 				const dims =
 					img.data && img.mimeType ? (getImageDimensions(img.data, img.mimeType) ?? undefined) : undefined;
 				return imageFallback(mimeType, dims);
@@ -73,7 +72,8 @@ const COLLAPSED_ARGS_CHARS = 100;
 /**
  * Generic tool call header: the title followed by the arguments. Collapsed, they are `key=value`
  * pairs on the title line, cut to {@link COLLAPSED_ARGS_CHARS}. Expanded, each is a `key: value`
- * line below the title, with strings shown raw and continuation lines indented.
+ * line below the title, with strings unquoted and continuation lines indented. The arguments come from the
+ * model, so they are shown without control characters.
  */
 export function formatToolCallWithArgs(title: string, args: unknown, theme: Theme, expanded: boolean): string {
 	const header = theme.fg("toolTitle", theme.bold(title));
@@ -86,11 +86,13 @@ export function formatToolCallWithArgs(title: string, args: unknown, theme: Them
 	if (expanded) {
 		const lines = entries.map(([key, value]) => {
 			const text = typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? String(value));
-			return `  ${key}: ${replaceTabs(text).replace(/\r/g, "").split("\n").join("\n    ")}`;
+			return `  ${singleLineText(key)}: ${replaceTabs(multiLineText(text)).split("\n").join("\n    ")}`;
 		});
 		return `${header}\n${theme.fg("muted", lines.join("\n"))}`;
 	}
-	const pairs = entries.map(([key, value]) => `${key}=${JSON.stringify(value) ?? String(value)}`).join(" ");
+	const pairs = entries
+		.map(([key, value]) => `${singleLineText(key)}=${singleLineText(JSON.stringify(value) ?? String(value))}`)
+		.join(" ");
 	const preview = pairs.length > COLLAPSED_ARGS_CHARS ? `${pairs.slice(0, COLLAPSED_ARGS_CHARS - 3)}...` : pairs;
 	return `${header} ${theme.fg("muted", preview)}`;
 }

@@ -39,7 +39,7 @@ export interface SubagentSettings {
 	maxDepth?: number;
 	/** Subagents running at once (default: 4). */
 	maxConcurrency?: number;
-	/** Tokens one subagent may spend before it is stopped (default: 400000). */
+	/** Tokens one subagent may spend before it is stopped (default: 800000). */
 	maxTokens?: number;
 	/** Milliseconds one subagent may run before it is stopped (default: 1200000). */
 	timeoutMs?: number;

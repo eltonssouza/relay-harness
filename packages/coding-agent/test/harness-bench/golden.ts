@@ -1,10 +1,9 @@
 /**
- * Reference classifications from the TypeScript harness, for other implementations to match.
+ * Reference classifications, so that a change of a rule shows every decision it changes.
  *
- * `crates/harness-core/tests/fixtures/classification.json` holds what `classifyCommand`,
- * `riskyOperations` and `deletionTargets` return for every command of the corpus plus edge cases.
- * The Rust port (`crates/harness-core/tests/golden.rs`) must return the same; `golden.test.ts`
- * fails when the file no longer matches the TypeScript code, so a rule change regenerates it:
+ * `classification.json` holds what `classifyCommand`, `riskyOperations` and `deletionTargets`
+ * return for every command of the corpus plus edge cases. `golden.test.ts` fails when the file no
+ * longer matches the code, so a rule change regenerates it, and its diff is reviewed:
  *
  *   npm run harness:golden
  */
@@ -27,12 +26,10 @@ import {
 } from "./corpus.ts";
 import { PILLARS_FILE, pillarsJson } from "./golden-pillars.ts";
 
-export const GOLDEN_FILE = fileURLToPath(
-	new URL("../../../../crates/harness-core/tests/fixtures/classification.json", import.meta.url),
-);
+const GOLDEN_FILE = fileURLToPath(new URL("./classification.json", import.meta.url));
 
 /** The workspace every classification runs in. */
-export const GOLDEN_CONTEXT = { cwd: "/work/app", home: "/home/dev" };
+const GOLDEN_CONTEXT = { cwd: "/work/app", home: "/home/dev" };
 
 /** Commands beyond the corpus that exercise the lexer and the rules at their edges. */
 const EDGE_COMMANDS = [
@@ -187,7 +184,7 @@ function entry(command: string, verifyCommands: readonly string[] = []): GoldenE
 }
 
 /** Every reference classification, in a stable order without duplicates. */
-export function goldenEntries(): GoldenEntry[] {
+function goldenEntries(): GoldenEntry[] {
 	const plain = new Set<string>([
 		...RISKY_COMMANDS.map((item) => item.command),
 		...SAFE_COMMANDS.map((item) => item.command),

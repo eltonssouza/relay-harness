@@ -538,6 +538,7 @@ export default function (relay: ExtensionAPI) {
 					const ok = await ctx.ui.confirm(
 						"Run project-local agents?",
 						`Agents: ${names}\nSource: ${dir}\n\nProject agents are repo-controlled. Only continue for trusted repositories.`,
+						{ authorization: true },
 					);
 					if (!ok)
 						return {

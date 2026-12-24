@@ -90,14 +90,14 @@ The dedicated history actions browse prompt history regardless of cursor positio
 | `tui.input.copy` | `ctrl+c` | Copy selection |
 | `tui.select.up` | `up` | Move selection up |
 | `tui.select.down` | `down` | Move selection down |
-| `tui.select.pageUp` | `pageUp` | Page up in list |
-| `tui.select.pageDown` | `pageDown` | Page down in list |
+| `tui.select.pageUp` | `pageUp` | Page up in a list, or in the text of a dialog that does not fit on the screen |
+| `tui.select.pageDown` | `pageDown` | Page down in a list, or in the text of a dialog that does not fit on the screen |
 | `tui.select.confirm` | `enter` | Confirm selection |
 | `tui.select.cancel` | `escape`, `ctrl+c` | Cancel selection |
 
 #### Fullscreen
 
-In fullscreen mode, these actions control the transcript and take precedence over editor actions using the same key.
+In fullscreen mode, these actions control the transcript and take precedence over editor actions using the same key. While a dialog has more text than the screen shows, `tui.select.pageUp` and `tui.select.pageDown` scroll the dialog first.
 
 | Keybinding id | Default | Description |
 |---|---|---|

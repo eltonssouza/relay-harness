@@ -18,12 +18,20 @@
 
 import type { BeforeToolCallResult } from "../types.ts";
 import {
+	type ClassifyContext,
+	commandLines,
 	deletionTargets,
+	isWriteTool,
+	normalizePath,
+	outsideWrites,
 	type RiskyOperation,
+	relativeToRoot,
 	requiresAuthorization,
-	riskyOperations,
+	riskyEffects,
+	riskyWritePath,
 	type ToolEffect,
 } from "./effects.ts";
+import { type ShellDialect, shellDialect } from "./shell.ts";
 import { clip, developerProse, phrasePattern, wordsPattern } from "./text.ts";
 
 // ============================================================================
@@ -543,8 +551,12 @@ export interface DeveloperCorrection {
 export interface AuthorizationRequest {
 	toolName: string;
 	effect: ToolEffect;
-	/** Stable identity of the operation, used for one-shot grants. */
+	/** The operation on one short line. It may leave out part of a long call, so it does not identify one. */
 	fingerprint: string;
+	/** The arguments that `effect.command` does not show. A question must show them too: they change what runs. */
+	otherArguments?: Record<string, unknown>;
+	/** When `effect.command` is risky for more than one reason, all of them; `effect.reason` is only the first. */
+	reasons?: readonly string[];
 }
 
 /**
@@ -563,18 +575,69 @@ export type Authorizer = (
  * `index.ts`. Both are lowercase with `/` separators.
  */
 function namesPath(request: string, path: string): boolean {
-	const escaped = path.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	return new RegExp(`(?<![\\p{L}\\p{N}_./-])${escaped}(?![\\p{L}\\p{N}_-]|[/.][\\p{L}\\p{N}_])`, "u").test(request);
+	const name = path.toLowerCase();
+	for (let start = request.indexOf(name); start !== -1; start = request.indexOf(name, start + 1)) {
+		const end = start + name.length;
+		if (splitsCharacter(request, start) || splitsCharacter(request, end)) continue;
+		PATH_START.lastIndex = start;
+		PATH_END.lastIndex = end;
+		if (PATH_START.test(request) && PATH_END.test(request)) return true;
+	}
+	return false;
 }
 
 /**
- * Whether `request` names the file at `path`, by any trailing part of it: `.relay/settings.json`
- * is named by "edit .relay/settings.json" and by "edit settings.json", but not by
- * "edit src/settings.json".
+ * Where a path can start and end in a request: `~/a` does not name `/a`. The path is not part of an
+ * expression: a long one is too large.
  */
-function namesFile(request: string, path: string): boolean {
-	const parts = path.replace(/\\/g, "/").toLowerCase().split("/").filter(Boolean);
-	return parts.some((_, index) => namesPath(request, parts.slice(index).join("/")));
+const PATH_START = /(?<![\p{L}\p{N}_./-])(?<![~:](?=\/))/uy;
+const PATH_END = /(?![\p{L}\p{N}_-]|[/.][\p{L}\p{N}_])/uy;
+
+/** Whether `index` is between the two halves of a character outside the basic plane. */
+function splitsCharacter(text: string, index: number): boolean {
+	return /^[\ud800-\udbff][\udc00-\udfff]$/.test(text.slice(Math.max(0, index - 1), index + 1));
+}
+
+/** Whether a request has to name a file by its path, or can leave out the directory. */
+type FileMention = "path" | "name";
+
+/**
+ * Whether `request` names the file at `path`, by the path or by a trailing part of it: "edit docs/a.md" and,
+ * where the `name` is enough, "edit a.md" name `../docs/a.md`, but "edit src/a.md" does not. A `path` needs a
+ * directory: "update the docs" does not name `../docs`.
+ */
+function namesFile(request: string, path: string, mention: FileMention): boolean {
+	const text = path.replace(/\\/g, "/").toLowerCase();
+	const isNameEnough = mention === "name";
+	if ((isNameEnough || /[/~:]/.test(text)) && namesPath(request, text)) return true;
+	let name = "";
+	for (const part of text.split("/").filter(Boolean).reverse()) {
+		const isName = name === "";
+		name = isName ? part : `${part}/${name}`;
+		if (isName && !isNameEnough) continue;
+		// A path can have more parts than the request has characters.
+		if (name.length > request.length) return false;
+		if (namesPath(request, name)) return true;
+	}
+	return false;
+}
+
+/**
+ * Whether `request` names the file that a tool writes at `path`. The name is enough, except for a file that
+ * runs code or holds credentials: only its path names it, as the call writes it, absolute, or from the
+ * workspace or the home directory. "edit app/.npmrc" does not name the `.npmrc` of the workspace `/w/app`.
+ */
+function namesToolTarget(request: string, path: string, { cwd, home }: ClassifyContext = {}): boolean {
+	const written = path.replace(/\\/g, "/");
+	const expanded = home ? written.replace(/^~(?=\/)/, () => home) : written;
+	const isAbsolute = /^(?:[/~]|[a-z]:\/)/i.test(expanded);
+	const full = normalizePath(isAbsolute || !cwd ? expanded : `${cwd}/${expanded}`);
+	// Without a workspace, only a sensitive file is risky.
+	if (riskyWritePath(full) === undefined) return namesFile(request, path, "name");
+	const inWorkspace = cwd && relativeToRoot(full, cwd);
+	const inHome = home && relativeToRoot(full, home);
+	const names = [written, full, inWorkspace, inHome && `~/${inHome}`];
+	return names.some((name) => name && namesPath(request, name));
 }
 
 const DELETE_REQUEST = wordsPattern([
@@ -657,26 +720,35 @@ const INFRA_COMMAND =
  * downloaded code, docker deletions, remote write requests, remote copies, writes to shell or
  * credential files, and inline interpreter code. A mention is too weak a signal for those.
  */
-const MENTIONS: Partial<Record<RiskyOperation, (request: string, command: string) => boolean>> = {
+const MENTIONS: Partial<
+	Record<
+		RiskyOperation,
+		(request: string, command: string, workspace: ClassifyContext | undefined, dialect: ShellDialect) => boolean
+	>
+> = {
 	"git-push": (request) => PUSH_REQUEST.test(request),
 	"git-force-push": (request) => FORCE_PUSH_REQUEST.test(request),
 	"git-reset": (request) => RESET_REQUEST.test(request),
 	"git-rebase": (request) => REBASE_REQUEST.test(request),
 	// The request names the deletion and every target as the command writes it.
-	delete: (request, command) => {
-		const targets = deletionTargets(command);
-		return (
-			DELETE_REQUEST.test(request) && targets !== undefined && targets.every((target) => namesPath(request, target))
-		);
+	delete: (request, command, workspace, dialect) => {
+		if (!DELETE_REQUEST.test(request)) return false;
+		return deletionTargets(command, workspace, dialect)?.every((target) => namesPath(request, target)) === true;
 	},
+	// The request names every file with its directory.
+	"write-outside": (request, command, workspace, dialect) =>
+		outsideWrites(command, workspace, dialect).every(
+			({ written, path }) => namesFile(request, written, "path") || namesFile(request, path, "path"),
+		),
 	publish: (request) => PUBLISH_REQUEST.test(request),
 	deploy: (request) => DEPLOY_REQUEST.test(request),
 	github: (request) => GITHUB_REQUEST.test(request),
 	"github-merge": (request) => MERGE_REQUEST.test(request),
 	"docker-push": (request) => DOCKER_PUSH_REQUEST.test(request),
-	infra: (request, command) => {
-		const changes = [...command.matchAll(INFRA_COMMAND)].map((match) => match[0].replace(/\s+/g, " ").toLowerCase());
-		return changes.length > 0 && changes.every((change) => request.includes(change));
+	infra: (request, command, workspace, dialect) => {
+		const changes = commandLines(command, workspace, dialect).flatMap((line) => line.match(INFRA_COMMAND) ?? []);
+		const names = new Set(changes.map((change) => change.replace(/\s+/g, " ").toLowerCase()));
+		return names.size > 0 && Array.from(names).every((name) => request.includes(name));
 	},
 };
 
@@ -773,8 +845,69 @@ function approvesPending(text: string): boolean {
 	return AFFIRMATIVE.test(prose) || BARE_APPROVAL.test(prose);
 }
 
-function fingerprint(toolName: string, effect: ToolEffect): string {
-	return `${toolName}:${(effect.command ?? effect.paths.join(",")).replace(/\s+/g, " ").trim()}`;
+/** Refused questions since the developer's last message after which no more are asked: a script can retry forever. */
+const MAX_REFUSALS = 3;
+
+/** How a question to the developer ended. `repeated` and `limit` were not asked. */
+type QuestionOutcome = "approved" | "declined" | "repeated" | "limit" | "stopped" | "unanswered";
+
+/** Whether `value` is a number that JSON writes as `null`: `1e999` in the arguments reads as Infinity. */
+const isNotFinite = (value: unknown) => typeof value === "number" && !Number.isFinite(value);
+
+/** What identifies a call for an approval: its tool and every argument, whatever the order of the keys. */
+function callKey(toolName: string, effect: ToolEffect, args: unknown): string {
+	return JSON.stringify([toolName, args ?? { command: effect.command, paths: effect.paths }], (_key, value) => {
+		// The keys of every other object are sorted, so none reads like this one.
+		if (isNotFinite(value)) return { number: String(value), a: 0 };
+		return value !== null && typeof value === "object" && !Array.isArray(value)
+			? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)))
+			: value;
+	});
+}
+
+/** The arguments other than those whose text is in `shown`, or undefined when there are none. */
+function argumentsBesides(args: unknown, shown: readonly string[]): Record<string, unknown> | undefined {
+	const entries = Object.entries(args ?? {});
+	for (const text of shown) {
+		const index = entries.findIndex(([, value]) => value === text);
+		if (index !== -1) entries.splice(index, 1);
+	}
+	return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/** The command or the files of a call and the start of its other arguments, on one short line. */
+function describeOperation(effect: ToolEffect, args: unknown): string {
+	const shown = effect.command ? [effect.command] : effect.paths;
+	const others = argumentsBesides(args, shown);
+	const json = JSON.stringify(others, (_key, value) => (isNotFinite(value) ? `<${value}>` : value));
+	return clip([shown.join(","), ...(others ? [json] : [])].join(" "), 160);
+}
+
+/** Why a risky call is blocked, for the agent. `call` is its short text. */
+function blockReason(outcome: Exclude<QuestionOutcome, "approved">, effect: ToolEffect, call: string): string {
+	const what = `${effect.kind} operation (${effect.reason ?? "unspecified effect"})`;
+	switch (outcome) {
+		case "declined":
+			return `Blocked: the developer declined this ${what}. Do not retry it; continue without it or ask how to proceed.`;
+		case "repeated":
+			return (
+				`Blocked: the developer already declined this ${what}, and is not asked again before their next message. ` +
+				"Do not retry it; continue without it or ask in the chat how to proceed."
+			);
+		case "limit":
+			return (
+				`Blocked: the developer declined ${MAX_REFUSALS} operations since their last message, so no more questions are asked ` +
+				`and every operation that needs approval is blocked, such as this ${what}. ` +
+				"Stop and ask in the chat how to proceed."
+			);
+		case "stopped":
+			return `Blocked: the call was stopped before the developer answered whether to allow this ${what}.`;
+		case "unanswered":
+			return (
+				`Blocked by the harness alignment policy: \`${call}\` is a ${what} and the developer has not authorized it. ` +
+				"Explain what it would do and ask the developer to confirm. If they confirm, retry the same call unchanged."
+			);
+	}
 }
 
 export interface AlignmentPolicyOptions extends ConstraintLedgerOptions {
@@ -784,6 +917,11 @@ export interface AlignmentPolicyOptions extends ConstraintLedgerOptions {
 	scopeGuard?: boolean;
 	/** Gate destructive and external effects. Default: true. */
 	authorizationGate?: boolean;
+	/**
+	 * The workspace the effects were classified with, so an operation that is risky only because of it,
+	 * such as a move out of the project, is judged with the others of the command. `HarnessCore` sets it.
+	 */
+	workspace?: ClassifyContext;
 }
 
 export type AlignmentDecision =
@@ -796,13 +934,18 @@ export class AlignmentPolicy {
 	private readonly authorize?: Authorizer;
 	private readonly scopeGuard: boolean;
 	private readonly authorizationGate: boolean;
+	private readonly workspace?: ClassifyContext;
+	/** Settles when no question asked so far is open. */
+	private questions: Promise<unknown> = Promise.resolve();
 	private latestRequest = "";
 	private questionOnly = false;
 	private scopeWarned = false;
-	/** Operations blocked while waiting for the developer's answer. */
-	private pending = new Set<string>();
-	/** One-shot grants from an affirmative answer. */
+	/** Operations blocked while waiting for the developer's answer: their text by {@link callKey}. */
+	private pending = new Map<string, string>();
+	/** One-shot grants from an affirmative answer, until the next message, by {@link callKey}. */
 	private grants = new Set<string>();
+	/** Operations refused on screen since the developer's last message, by {@link callKey}. */
+	private refused = new Set<string>();
 	private correctionList: DeveloperCorrection[] = [];
 	/** Whether the latest developer message corrected the agent. */
 	private correcting = false;
@@ -814,6 +957,7 @@ export class AlignmentPolicy {
 		this.authorize = options.authorize;
 		this.scopeGuard = options.scopeGuard ?? true;
 		this.authorizationGate = options.authorizationGate ?? true;
+		this.workspace = options.workspace;
 	}
 
 	/**
@@ -832,28 +976,32 @@ export class AlignmentPolicy {
 			if (this.correctionList.length > 12) this.correctionList.shift();
 			this.onCorrection?.(this.correctionList);
 		}
+		// A grant answers the message before it: an unused one must not outlive "não faça push".
+		this.grants.clear();
 		if (this.pending.size > 0 && approvesPending(text)) {
-			for (const operation of this.pending) this.grants.add(operation);
+			for (const key of this.pending.keys()) this.grants.add(key);
 		}
 		this.pending.clear();
+		this.refused.clear();
 	}
 
 	/**
-	 * Drop state that belongs to the conversation as it was: pending approvals, one-shot grants and
-	 * the latest request. The next developer message sets them again.
+	 * Drop state that belongs to the conversation as it was: pending approvals, one-shot grants,
+	 * refusals and the latest request. The next developer message sets them again.
 	 */
 	resetConversationState(): void {
 		this.pending.clear();
 		this.grants.clear();
+		this.refused.clear();
 		this.latestRequest = "";
 		this.questionOnly = false;
 		this.scopeWarned = false;
 		this.correcting = false;
 	}
 
-	/** Operations currently waiting for the developer's approval. */
+	/** Operations currently waiting for the developer's approval, each on one short line. */
 	pendingAuthorizations(): string[] {
-		return [...this.pending];
+		return [...this.pending.values()];
 	}
 
 	/** Corrections the developer made in this conversation, oldest first. */
@@ -872,10 +1020,13 @@ export class AlignmentPolicy {
 		return "The developer's latest message corrects your previous approach. Adopt the correction as stated, prefer the simplest design that satisfies it, and do not reintroduce what they rejected.";
 	}
 
-	/** Decide whether a tool call may run. */
-	async check(toolName: string, effect: ToolEffect, signal?: AbortSignal): Promise<AlignmentDecision> {
+	/**
+	 * Decide whether a tool call may run. `args` are its validated arguments: an approval holds for exactly
+	 * these. Without them it holds for the command or the paths of `effect`.
+	 */
+	async check(toolName: string, effect: ToolEffect, signal?: AbortSignal, args?: unknown): Promise<AlignmentDecision> {
 		if (this.authorizationGate && requiresAuthorization(effect.kind)) {
-			return this.checkAuthorization(toolName, effect, signal);
+			return this.checkAuthorization(toolName, effect, signal, args);
 		}
 		// A shell command that edits files (`sed -i`, `>`, `git apply`) is an edit like the `edit` tool.
 		const edits = effect.kind === "write" || effect.writes !== undefined;
@@ -908,13 +1059,50 @@ export class AlignmentPolicy {
 		].join("\n");
 	}
 
+	/**
+	 * Ask the developer, once the questions asked before are answered: calls that run in parallel would
+	 * otherwise open their questions at the same time. A call whose signal aborts stops waiting and makes
+	 * way for the next question, whether its own question is open or not. Refusals are read when the turn
+	 * of the question comes, so they also stop the questions that calls made at once still wait for.
+	 */
+	private async ask(key: string, request: AuthorizationRequest, signal?: AbortSignal): Promise<QuestionOutcome> {
+		const { authorize } = this;
+		if (!authorize) return "unanswered";
+		const stopped = Promise.withResolvers<QuestionOutcome>();
+		const stop = () => stopped.resolve("stopped");
+		if (signal?.aborted) stop();
+		signal?.addEventListener("abort", stop, { once: true });
+		const previous = this.questions;
+		const asked = previous.then(async (): Promise<QuestionOutcome> => {
+			if (signal?.aborted) return "stopped";
+			if (this.refused.has(key)) return "repeated";
+			if (this.refused.size >= MAX_REFUSALS) return "limit";
+			const approved = await authorize(request, signal);
+			// An abort closes the dialog, which then answers no: the developer refused nothing.
+			if (signal?.aborted) return "stopped";
+			if (approved === undefined) return "unanswered";
+			if (approved) return "approved";
+			this.refused.add(key);
+			return "declined";
+		});
+		const answer = Promise.race([asked, stopped.promise]);
+		// A question that failed is over too. Its own caller gets the error.
+		this.questions = previous.then(() => answer).catch(() => undefined);
+		try {
+			return await answer;
+		} finally {
+			signal?.removeEventListener("abort", stop);
+		}
+	}
+
 	private async checkAuthorization(
 		toolName: string,
 		effect: ToolEffect,
-		signal?: AbortSignal,
+		signal: AbortSignal | undefined,
+		args: unknown,
 	): Promise<AlignmentDecision> {
-		const operation = fingerprint(toolName, effect);
-		if (this.grants.delete(operation)) return { action: "allow", via: "grant" };
+		const key = callKey(toolName, effect, args);
+		if (this.grants.delete(key)) return { action: "allow", via: "grant" };
 
 		const command = effect.command ?? "";
 		// Only affirmative clauses authorize: "não faça push ainda" names the operation to forbid it.
@@ -927,33 +1115,40 @@ export class AlignmentPolicy {
 			.replace(/(^|\s)(?:\.\/)+/g, "$1");
 		// Every risky operation in the command must be named: "push the branch" authorizes the push
 		// in `git push && git reset --hard`, not the reset.
-		const operations = command ? riskyOperations(command) : [];
-		const named = operations.length > 0 && operations.every((risky) => MENTIONS[risky]?.(request, command) === true);
+		const dialect = shellDialect(toolName);
+		const risks = command ? riskyEffects(command, this.workspace, dialect) : [];
+		// Several rules can find one operation, and reading a long command again for each takes time.
+		const operations = [...new Set(risks.map((risk) => risk.operation))];
+		const named =
+			operations.length > 0 &&
+			operations.every((operation) => MENTIONS[operation]?.(request, command, this.workspace, dialect) === true);
 		if (named) return { action: "allow", via: "request" };
 
-		// A write to a sensitive or outside path is allowed when the request names that file.
-		const namesTarget =
-			command === "" && effect.paths.length > 0 && effect.paths.every((path) => namesFile(request, path));
-		if (namesTarget) return { action: "allow", via: "request" };
+		// A write to a sensitive or outside path is allowed when the request names that file. A file says
+		// nothing about a tool that deletes, or that declares what else it changes.
+		const onlyWrites = command === "" && isWriteTool(toolName) && effect.kind === "external" && !effect.declared;
+		const namesTargets =
+			effect.paths.length > 0 && effect.paths.every((path) => namesToolTarget(request, path, this.workspace));
+		if (onlyWrites && namesTargets) return { action: "allow", via: "request" };
 
-		const approved = await this.authorize?.({ toolName, effect, fingerprint: operation }, signal);
-		if (approved === true) return { action: "allow", via: "authorizer" };
-		if (approved === false) {
-			return {
-				action: "block",
-				kind: "authorization",
-				reason: `Blocked: the developer declined this ${effect.kind} operation (${effect.reason ?? "unspecified effect"}). Do not retry it; continue without it or ask how to proceed.`,
-			};
-		}
-
-		this.pending.add(operation);
-		return {
-			action: "block",
-			kind: "authorization",
-			reason:
-				`Blocked by the harness alignment policy: \`${clip(command || toolName, 160)}\` is a ${effect.kind} operation ` +
-				`(${effect.reason ?? "unspecified effect"}) and the developer has not authorized it. ` +
-				"Explain what it would do and ask the developer to confirm. If they confirm, retry the same call unchanged.",
-		};
+		const operation = describeOperation(effect, args);
+		const fingerprint = `${toolName}:${operation}`;
+		const otherArguments = argumentsBesides(args, command ? [command] : []);
+		const reasons = [...new Set(risks.map((risk) => risk.reason))];
+		const outcome = await this.ask(
+			key,
+			{
+				toolName,
+				effect,
+				fingerprint,
+				...(otherArguments ? { otherArguments } : {}),
+				...(reasons.length > 1 ? { reasons } : {}),
+			},
+			signal,
+		);
+		if (outcome === "approved") return { action: "allow", via: "authorizer" };
+		if (outcome === "unanswered") this.pending.set(key, fingerprint);
+		const call = command ? operation : `${toolName} ${operation}`.trim();
+		return { action: "block", kind: "authorization", reason: blockReason(outcome, effect, call) };
 	}
 }

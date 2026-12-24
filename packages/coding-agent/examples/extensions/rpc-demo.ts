@@ -54,7 +54,7 @@ export default function (relay: ExtensionAPI) {
 				return { block: true, reason: "Dangerous command blocked (no UI)" };
 			}
 
-			const choice = await ctx.ui.select(`Dangerous command: ${command}`, ["Allow", "Block"]);
+			const choice = await ctx.ui.select(`Dangerous command: ${command}`, ["Block", "Allow"]);
 			if (choice !== "Allow") {
 				ctx.ui.notify("Command blocked by user", "warning");
 				return { block: true, reason: "Blocked by user" };
@@ -71,7 +71,9 @@ export default function (relay: ExtensionAPI) {
 		if (event.reason !== "new") return;
 		if (!ctx.hasUI) return;
 
-		const confirmed = await ctx.ui.confirm("Clear session?", "All messages will be lost.");
+		const confirmed = await ctx.ui.confirm("Clear session?", "All messages will be lost.", {
+			authorization: true,
+		});
 		if (!confirmed) {
 			ctx.ui.notify("Clear cancelled", "info");
 			return { cancel: true };

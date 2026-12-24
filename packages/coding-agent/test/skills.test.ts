@@ -1,4 +1,5 @@
-import { homedir } from "os";
+import { mkdtempSync, rmSync, writeFileSync } from "fs";
+import { homedir, tmpdir } from "os";
 import { join, resolve } from "path";
 import { describe, expect, it } from "vitest";
 import { parseSkillBlock } from "../src/core/agent-session.ts";
@@ -225,6 +226,44 @@ describe("skills", () => {
 
 			expect(skills).toHaveLength(1);
 			expect(skills[0].disableModelInvocation).toBe(false);
+		});
+
+		it.each([
+			["", false, false],
+			["disable-model-invocation:", false, false],
+			["disable-model-invocation: null", false, false],
+			["disable-model-invocation: false", false, false],
+			["disable-model-invocation: true", true, false],
+			['disable-model-invocation: "true"', true, true],
+			['disable-model-invocation: "false"', true, true],
+			["disable-model-invocation: yes", true, true],
+			['disable-model-invocation: ""', true, true],
+			["disable-model-invocation: 0", true, true],
+			["disable-model-invocation: [true]", true, true],
+		])("leaves a skill with %j to the user: %s, with a warning: %s", (field, userOnly, warns) => {
+			const dir = mkdtempSync(join(tmpdir(), "relay-skills-"));
+			try {
+				const filePath = join(dir, "SKILL.md");
+				writeFileSync(filePath, `---\nname: x\ndescription: X.\n${field}\n---\nBody\n`);
+				const { skills, diagnostics } = loadSkillsFromDir({ dir, source: "test" });
+
+				expect(skills.map((skill) => skill.disableModelInvocation)).toEqual([userOnly]);
+				expect(formatSkillsForPrompt(skills) === "").toBe(userOnly);
+				expect(diagnostics).toEqual(
+					warns
+						? [
+								{
+									type: "warning",
+									message:
+										"disable-model-invocation must be true or false; until then only the user can start the skill",
+									path: filePath,
+								},
+							]
+						: [],
+				);
+			} finally {
+				rmSync(dir, { recursive: true, force: true });
+			}
 		});
 	});
 

@@ -4,6 +4,7 @@ import { basename, dirname, join, relative, resolve, sep } from "path";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import { parseFrontmatter } from "../utils/frontmatter.ts";
 import { canonicalizePath, resolvePath } from "../utils/paths.ts";
+import { renderTaggedBlock } from "../utils/untrusted-text.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "./source-info.ts";
 
@@ -67,7 +68,8 @@ function addIgnoreRules(ig: IgnoreMatcher, dir: string, rootDir: string): void {
 export interface SkillFrontmatter {
 	name?: string;
 	description?: string;
-	"disable-model-invocation"?: boolean;
+	/** A boolean, but the file may hold any value: read it with `isUserOnlySkill`. */
+	"disable-model-invocation"?: unknown;
 	[key: string]: unknown;
 }
 
@@ -274,6 +276,19 @@ function loadSkillsFromDirInternal(
 	return { skills, diagnostics };
 }
 
+/** The name a skill file declares: the one in its frontmatter, or else its folder's. */
+export function declaredSkillName(filePath: string, frontmatter: SkillFrontmatter): string {
+	return (typeof frontmatter.name === "string" && frontmatter.name) || basename(dirname(filePath));
+}
+
+/**
+ * Whether only the user may start the skill: `disable-model-invocation` is there and is not `false`. A value
+ * that is not a boolean, such as `"true"`, was written to restrict the skill, so it does.
+ */
+export function isUserOnlySkill(frontmatter: SkillFrontmatter): boolean {
+	return (frontmatter["disable-model-invocation"] ?? false) !== false;
+}
+
 function loadSkillFromFile(
 	filePath: string,
 	source: string,
@@ -307,20 +322,14 @@ function loadSkillFromFile(
 		return { skill: null, diagnostics };
 	}
 
-	const skillDir = dirname(filePath);
-	const parentDirName = basename(skillDir);
-
 	// Validate description
 	const descErrors = validateDescription(description);
 	for (const error of descErrors) {
 		diagnostics.push({ type: "warning", message: error, path: filePath });
 	}
 
-	// Use name from frontmatter, or fall back to parent directory name
-	const frontmatterName = typeof frontmatter.name === "string" ? frontmatter.name : undefined;
-	const name = frontmatterName || parentDirName;
-
 	// Validate name
+	const name = declaredSkillName(filePath, frontmatter);
 	const nameErrors = validateName(name);
 	for (const error of nameErrors) {
 		diagnostics.push({ type: "warning", message: error, path: filePath });
@@ -331,6 +340,16 @@ function loadSkillFromFile(
 		return { skill: null, diagnostics };
 	}
 
+	const userOnly = isUserOnlySkill(frontmatter);
+	if (userOnly && frontmatter["disable-model-invocation"] !== true) {
+		diagnostics.push({
+			type: "warning",
+			message: "disable-model-invocation must be true or false; until then only the user can start the skill",
+			path: filePath,
+		});
+	}
+
+	const skillDir = dirname(filePath);
 	return {
 		skill: {
 			name,
@@ -338,7 +357,7 @@ function loadSkillFromFile(
 			filePath,
 			baseDir: skillDir,
 			sourceInfo: createSkillSourceInfo(filePath, skillDir, source),
-			disableModelInvocation: frontmatter["disable-model-invocation"] === true,
+			disableModelInvocation: userOnly,
 		},
 		diagnostics,
 	};
@@ -348,20 +367,15 @@ function loadSkillFromFile(
  * The block `/skill:name` puts in the developer's message and the `skill` tool returns, with the skill
  * file's `body`, where `${CLAUDE_SKILL_DIR}` becomes the skill's folder. It has forward slashes, because
  * Git Bash treats an unquoted backslash as an escape.
- *
- * The harness drops the block when it reads what the developer asked for, removing ``` fences first and
- * tagged blocks after. A `</skill>` in the text is escaped, a fence in the name or path is broken up and
- * an open fence in the body is closed: each would hide one of the block's tags or end the block early,
- * and the file would count as the developer's words.
  */
 export function renderSkillBlock(skill: Pick<Skill, "name" | "filePath" | "baseDir">, body: string): string {
 	const spaces = /\s/.test(skill.baseDir) ? "\nThe skill folder contains spaces: quote it in shell commands." : "";
-	const header = `<skill name="${skill.name}" location="${skill.filePath}">\nReferences are relative to ${skill.baseDir}.${spaces}`;
-	// biome-ignore lint/suspicious/noTemplateCurlyInString: the variable is text in the skill file.
-	const instructions = body.replaceAll("${CLAUDE_SKILL_DIR}", () => toPosixPath(skill.baseDir));
-	const text = `${header.replace(/`(?=``)/g, "`\\")}\n\n${instructions}`.replaceAll("</skill>", "<\\/skill>");
-	const fences = text.match(/```/g)?.length ?? 0;
-	return `${text}${fences % 2 === 1 ? "\n```" : ""}\n</skill>`;
+	return renderTaggedBlock({
+		tag: "skill",
+		header: `<skill name="${skill.name}" location="${skill.filePath}">\nReferences are relative to ${skill.baseDir}.${spaces}\n\n`,
+		// biome-ignore lint/suspicious/noTemplateCurlyInString: the variable is text in the skill file.
+		body: body.replaceAll("${CLAUDE_SKILL_DIR}", () => toPosixPath(skill.baseDir)),
+	});
 }
 
 /** Re-read registered files without discovering new paths or silently accepting renamed resources. */

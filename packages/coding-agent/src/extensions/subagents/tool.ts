@@ -22,8 +22,10 @@ import type { ResourceLoader } from "../../core/resource-loader.ts";
 import { createAgentSession } from "../../core/sdk.ts";
 import { SessionManager } from "../../core/session-manager.ts";
 import { type Settings, SettingsManager, type SubagentSettings } from "../../core/settings-manager.ts";
+import { type BuildSystemPromptOptions, normalizeBuildSystemPromptOptions } from "../../core/system-prompt.ts";
 import { combineUsage } from "../../core/usage-totals.ts";
-import { type AgentCatalog, type AgentDefinition, agentPrompt } from "./definitions.ts";
+import { skillTool } from "../skills/tool.ts";
+import { type AgentCatalog, type AgentDefinition, agentListing, agentPrompt } from "./definitions.ts";
 import { type RouterData, routeAgentTool } from "./route.ts";
 
 export interface SubagentLimits {
@@ -40,7 +42,7 @@ export interface SubagentLimits {
 export const DEFAULT_SUBAGENT_LIMITS: SubagentLimits = {
 	maxDepth: 3,
 	maxConcurrency: 4,
-	maxTokens: 400_000,
+	maxTokens: 800_000,
 	timeoutMs: 20 * 60_000,
 };
 
@@ -61,12 +63,19 @@ export function subagentLimits(settings?: SubagentSettings | null): SubagentLimi
 	};
 }
 
+/** Context files and skills of the main session, which every subagent below it gets. */
+type MainSessionResources = Pick<BuildSystemPromptOptions, "contextFiles" | "skills">;
+
 export interface AgentToolOptions {
 	/** Depth of the session that owns the tool: 1 for the developer's session. */
 	depth: number;
 	limits: SubagentLimits;
-	/** Agent definitions available to the session. */
+	/** Agent definitions available to the session. Read once per call; the subagent's own tool gets the same catalog. */
 	catalog: (ctx: ExtensionToolContext) => AgentCatalog;
+	/** The only agents the tool may start, from `Agent(a, b)` in its owner's definition. Without it, every agent. */
+	allowedAgents?: readonly string[];
+	/** Absent for the developer's session, whose tool takes them from the context of the call. */
+	resources?: MainSessionResources;
 	/** Settings the subagent inherits: harness, model tiers, shell. */
 	settings: () => Settings;
 	/** Shared by every session of one chain, so `maxConcurrency` holds across levels. */
@@ -170,15 +179,19 @@ const AgentParams = Type.Object({
 	subagent_type: Type.String({ description: "The type of specialized agent to use for this task" }),
 });
 
-/** No discovery and no extensions: a subagent gets only the tools its definition names. */
-function subagentResourceLoader(systemPrompt: string): ResourceLoader {
+/** No discovery and no extensions: a subagent gets the tools its definition names, and these resources. */
+function subagentResourceLoader(
+	systemPrompt: string,
+	{ contextFiles = [], skills = [] }: MainSessionResources,
+): ResourceLoader {
 	const extensions = { extensions: [], errors: [], runtime: createExtensionRuntime() };
 	return {
 		getExtensions: () => extensions,
-		getSkills: () => ({ skills: [], diagnostics: [] }),
+		getSkills: () => ({ skills, diagnostics: [] }),
 		getPrompts: () => ({ prompts: [], diagnostics: [] }),
 		getThemes: () => ({ themes: [], diagnostics: [] }),
-		getAgentsFiles: () => ({ agentsFiles: [] }),
+		// Without `projectAgentsPath`: a subagent is not told to create the project's AGENTS.md.
+		getAgentsFiles: () => ({ agentsFiles: contextFiles }),
 		getSystemPrompt: () => systemPrompt,
 		getSystemPromptSource: () => undefined,
 		getAppendSystemPrompt: () => [],
@@ -234,6 +247,11 @@ function subagentModel(
 	return named ?? current;
 }
 
+/** Whether `Agent(a, b)` lets its owner start the agent `name`. Without the list, every agent. */
+function permits(allowedAgents: readonly string[] | undefined, name: string): boolean {
+	return allowedAgents?.includes(name) ?? true;
+}
+
 const ZERO_USAGE: Usage = {
 	input: 0,
 	output: 0,
@@ -256,6 +274,7 @@ interface SubagentResult {
 
 async function runSubagent(
 	definition: AgentDefinition,
+	catalog: AgentCatalog,
 	brief: string,
 	options: AgentToolOptions,
 	ctx: ExtensionToolContext,
@@ -266,9 +285,18 @@ async function runSubagent(
 	const settings = options.settings();
 	const model = subagentModel(definition, ctx, settings);
 	if (!model) throw new Error("no model is selected");
-	const delegates = definition.tools.includes("agent") && options.depth + 1 < options.limits.maxDepth;
+	// Checked here too, not only by the subagent's session: its prompt must not name a tool it lacks.
+	const excluded = ctx.excludedTools();
+	const tools = definition.tools.filter((tool) => !excluded.includes(tool));
+	const delegates = tools.includes("agent") && options.depth + 1 < options.limits.maxDepth;
 	// A subagent that delegates also routes, when an installed catalog ships routing data.
-	const routes = delegates && options.router?.() !== undefined;
+	const routes = delegates && !excluded.includes("route_agent") && options.router?.() !== undefined;
+	// Always the main session's: this agent's own prompt may leave them out. Copied, because an extension
+	// can change the options of the run while the subagent works.
+	const { contextFiles, skills } =
+		options.resources ?? normalizeBuildSystemPromptOptions(ctx.getSystemPromptOptions());
+	// Without a skill the model may start, there is nothing to load.
+	const loadsSkills = tools.includes("skill") && (skills ?? []).some((skill) => !skill.disableModelInvocation);
 	const outcomes: DelegatedOutcome[] = [];
 	const customTools = [
 		...(delegates
@@ -277,23 +305,46 @@ async function runSubagent(
 						...options,
 						depth: options.depth + 1,
 						slot,
+						// Read again, a subagent could rewrite a definition with more tools and start it.
+						catalog: () => catalog,
+						// Replaces the caller's limit, also with undefined: it applies only to the agent that declares it.
+						allowedAgents: definition.allowedAgents,
+						resources: { contextFiles, skills },
 						onDelegated: (nested) => outcomes.push(...nested),
 					}),
 				]
 			: []),
 		...(routes && options.router ? [routeAgentTool(options.router)] : []),
+		...(loadsSkills ? [skillTool()] : []),
 	];
+	const unavailable = [...definition.unavailableTools, ...definition.tools.filter((tool) => excluded.includes(tool))];
+	const missingTools =
+		unavailable.length > 0
+			? `\n\nTools your definition names that are not available here: ${unavailable.join(", ")}. Work without them, and say in your report what you could not check or ask.`
+			: "";
+	// The same agents that the subagent's own tool can start.
+	const listing = delegates
+		? agentListing(catalog.agents.filter(({ name }) => permits(definition.allowedAgents, name)))
+		: "";
 	const { session } = await createAgentSession({
 		cwd: ctx.cwd,
 		model,
 		modelRuntime: ctx.modelRegistry.modelRuntime,
 		tools: [
-			...definition.tools.filter((tool) => tool !== "agent"),
+			...tools.filter((tool) => tool !== "agent" && (tool !== "skill" || loadsSkills)),
 			...(delegates ? ["agent"] : []),
 			...(routes ? ["route_agent"] : []),
 		],
+		// The agents this one starts take the names from its session.
+		excludeTools: [...excluded],
 		customTools,
-		resourceLoader: subagentResourceLoader(`${agentPrompt(definition)}\n\nWorking directory: ${ctx.cwd}`),
+		resourceLoader: subagentResourceLoader(
+			`${agentPrompt(definition)}${missingTools}\n\nWorking directory: ${ctx.cwd}${listing && `\n\n${listing}`}`,
+			{
+				contextFiles: definition.omitContextFiles ? [] : contextFiles,
+				skills: loadsSkills ? skills : [],
+			},
+		),
 		sessionManager: SessionManager.inMemory(ctx.cwd),
 		settingsManager: SettingsManager.inMemory(
 			{
@@ -306,7 +357,7 @@ async function runSubagent(
 				...(settings.shellCommandPrefix ? { shellCommandPrefix: settings.shellCommandPrefix } : {}),
 				...(settings.modelTiers ? { modelTiers: settings.modelTiers } : {}),
 			},
-			// Trusted by default otherwise, which would give the child's subagents the project's agents.
+			// The parent's project trust: an in-memory manager is trusted by default.
 			{ projectTrusted: ctx.isProjectTrusted() },
 		),
 	});
@@ -389,6 +440,7 @@ async function runSubagent(
 /** Run a subagent once it has a slot. One aborted before that never starts. */
 async function runInSlot(
 	definition: AgentDefinition,
+	catalog: AgentCatalog,
 	brief: string,
 	options: AgentToolOptions,
 	ctx: ExtensionToolContext,
@@ -401,7 +453,7 @@ async function runInSlot(
 	}
 	const slot = new SubagentSlot(options.limiter);
 	try {
-		return await runSubagent(definition, brief, options, ctx, signal, onProgress, slot);
+		return await runSubagent(definition, catalog, brief, options, ctx, signal, onProgress, slot);
 	} finally {
 		slot.release();
 	}
@@ -413,24 +465,32 @@ export function agentTool(options: AgentToolOptions) {
 		name: "agent",
 		label: "Agent",
 		description:
-			"Delegate a task to a specialist subagent. It runs with its own tools and model, sees only the prompt you give it, and returns its final report. Give it a complete brief: the goal, the files involved, and what done looks like. Its edits and checks count as yours: verify before reporting completion.",
+			"Delegate a task to a specialist subagent. It runs with its own tools and model, sees the prompt you give it and, unless its definition leaves them out, the project's instructions, but not this conversation, and returns its final report. Give it a complete brief: the goal, the files involved, and what done looks like. Its edits and checks count as yours: verify before reporting completion.",
 		parameters: AgentParams,
 		// Declared to the model only where agent definitions exist; the extension activates it.
 		defaultActive: false,
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const catalog = options.catalog(ctx);
-			const definition = catalog.agents.find((agent) => agent.name === params.subagent_type);
+			const requested = params.subagent_type;
+			const agents = catalog.agents.filter(({ name }) => permits(options.allowedAgents, name));
+			const definition = agents.find((agent) => agent.name === requested);
 			if (!definition) {
-				const names = catalog.agents.map((agent) => agent.name).join(", ") || "none installed";
+				const names = agents.map((agent) => agent.name).join(", ") || "none installed";
+				// Without the reason, which can contain text from the file.
+				const rejected =
+					permits(options.allowedAgents, requested) && catalog.rejected.some(({ name }) => name === requested);
+				const problem = rejected
+					? `Agent "${requested}" was not loaded, because its definition was rejected. /agents shows why.`
+					: `Unknown subagent_type "${requested}".`;
 				return {
-					content: [text(`Unknown subagent_type "${params.subagent_type}". Available agents: ${names}.`)],
+					content: [text(`${problem} Available agents: ${names}.`)],
 					details: undefined,
 					isError: true,
 				};
 			}
 			try {
 				const run = () =>
-					runInSlot(definition, params.prompt, options, ctx, signal, (line) =>
+					runInSlot(definition, catalog, params.prompt, options, ctx, signal, (line) =>
 						onUpdate?.({ content: [text(line)], details: undefined }),
 					);
 				const result = await (options.slot ? options.slot.lendDuring(run, signal) : run());
