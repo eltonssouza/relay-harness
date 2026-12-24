@@ -3,7 +3,8 @@
  * process. Definitions load from the project (`.relay/agents`, trusted projects only), from
  * `<agent-dir>/agents`, and from installed catalogs such as general-agents; an earlier source
  * replaces a definition of the same name in a later one. The tool is declared to the model only in
- * sessions that have at least one definition. `/agents` lists them.
+ * sessions that have at least one definition, and the prompt then lists the agents. `/agents` lists
+ * them for the developer.
  */
 
 import { join } from "node:path";
@@ -11,7 +12,7 @@ import { CONFIG_DIR_NAME, getAgentDir } from "../../config.ts";
 import type { ExtensionAPI, ExtensionToolContext } from "../../core/extensions/types.ts";
 import { singleLineText } from "../../utils/untrusted-text.ts";
 import { installedCatalogSources } from "./catalogs.ts";
-import { type AgentCatalog, type DefinitionSource, loadAgentCatalog } from "./definitions.ts";
+import { type AgentCatalog, agentListing, type DefinitionSource, loadAgentCatalog } from "./definitions.ts";
 import { findRouterData, routeAgentTool } from "./route.ts";
 import { agentTool, Limiter, type SubagentLimits, subagentLimits } from "./tool.ts";
 
@@ -85,5 +86,14 @@ export default function subagentsExtension(relay: ExtensionAPI): void {
 			...(!active.includes("route_agent") && router() ? ["route_agent"] : []),
 		];
 		if (added.length > 0) relay.setActiveTools([...active, ...added]);
+	});
+	// Read again for every prompt, as the tool does for every call. Relay sends the section only when it changed.
+	relay.on("before_agent_start", (event, ctx) => {
+		const { sections, selectedTools } = event.systemPromptOptions;
+		const listing = selectedTools.includes("agent")
+			? agentListing(loadAgentCatalog(definitionSources(ctx)).agents)
+			: "";
+		if (listing) sections.agents = listing;
+		else delete sections.agents;
 	});
 }

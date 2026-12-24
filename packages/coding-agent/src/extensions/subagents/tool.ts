@@ -25,7 +25,7 @@ import { type Settings, SettingsManager, type SubagentSettings } from "../../cor
 import { type BuildSystemPromptOptions, normalizeBuildSystemPromptOptions } from "../../core/system-prompt.ts";
 import { combineUsage } from "../../core/usage-totals.ts";
 import { skillTool } from "../skills/tool.ts";
-import { type AgentCatalog, type AgentDefinition, agentPrompt } from "./definitions.ts";
+import { type AgentCatalog, type AgentDefinition, agentListing, agentPrompt } from "./definitions.ts";
 import { type RouterData, routeAgentTool } from "./route.ts";
 
 export interface SubagentLimits {
@@ -247,6 +247,11 @@ function subagentModel(
 	return named ?? current;
 }
 
+/** Whether `Agent(a, b)` lets its owner start the agent `name`. Without the list, every agent. */
+function permits(allowedAgents: readonly string[] | undefined, name: string): boolean {
+	return allowedAgents?.includes(name) ?? true;
+}
+
 const ZERO_USAGE: Usage = {
 	input: 0,
 	output: 0,
@@ -317,6 +322,10 @@ async function runSubagent(
 		unavailable.length > 0
 			? `\n\nTools your definition names that are not available here: ${unavailable.join(", ")}. Work without them, and say in your report what you could not check or ask.`
 			: "";
+	// The same agents that the subagent's own tool can start.
+	const listing = delegates
+		? agentListing(catalog.agents.filter(({ name }) => permits(definition.allowedAgents, name)))
+		: "";
 	const { session } = await createAgentSession({
 		cwd: ctx.cwd,
 		model,
@@ -330,7 +339,7 @@ async function runSubagent(
 		excludeTools: [...excluded],
 		customTools,
 		resourceLoader: subagentResourceLoader(
-			`${agentPrompt(definition)}${missingTools}\n\nWorking directory: ${ctx.cwd}`,
+			`${agentPrompt(definition)}${missingTools}\n\nWorking directory: ${ctx.cwd}${listing && `\n\n${listing}`}`,
 			{
 				contextFiles: definition.omitContextFiles ? [] : contextFiles,
 				skills: loadsSkills ? skills : [],
@@ -463,13 +472,13 @@ export function agentTool(options: AgentToolOptions) {
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const catalog = options.catalog(ctx);
 			const requested = params.subagent_type;
-			const permitted = (name: string) => options.allowedAgents?.includes(name) ?? true;
-			const agents = catalog.agents.filter((agent) => permitted(agent.name));
+			const agents = catalog.agents.filter(({ name }) => permits(options.allowedAgents, name));
 			const definition = agents.find((agent) => agent.name === requested);
 			if (!definition) {
 				const names = agents.map((agent) => agent.name).join(", ") || "none installed";
 				// Without the reason, which can contain text from the file.
-				const rejected = permitted(requested) && catalog.rejected.some(({ name }) => name === requested);
+				const rejected =
+					permits(options.allowedAgents, requested) && catalog.rejected.some(({ name }) => name === requested);
 				const problem = rejected
 					? `Agent "${requested}" was not loaded, because its definition was rejected. /agents shows why.`
 					: `Unknown subagent_type "${requested}".`;
