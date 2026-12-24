@@ -1,6 +1,5 @@
 /** What a session recognizes as risky in the arguments and the hints of its tools. */
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AgentToolCall } from "@relay-harness/agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@relay-harness/ai";
@@ -52,7 +51,7 @@ describe("AgentSession recognition of risky calls", () => {
 	it("judges the path that the write tool resolves", async () => {
 		const { harness } = await create();
 		const { core } = harness.session.harnessCore;
-		const outside = pathToFileURL(join(homedir(), "relay-recognition", "x")).href;
+		const outside = pathToFileURL(resolve("/relay-recognition/x")).href;
 		for (const path of ["@../../../../../x", outside, "@.husky/pre-push"]) {
 			expect(core.classify(write(path)).kind, path).toBe("external");
 		}
