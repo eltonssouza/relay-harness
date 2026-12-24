@@ -18,17 +18,16 @@ import {
 	extractConstraints,
 	HarnessCore,
 	type HarnessCoreEvent,
-	type HarnessEngineFactory,
 	isCorrection,
 	isQuestionOnly,
 	messageOrigin,
 	requiresAuthorization,
 	riskyOperations,
 	SliceDiscipline,
+	TypeScriptHarnessEngine,
 	type WorkspaceProbe,
 } from "../src/harness/index.ts";
 import { parseShell } from "../src/harness/shell.ts";
-import { createHarnessWasmEngine } from "../src/harness-wasm/index.ts";
 import type { AgentMessage, AgentTool, AgentToolCall, StreamFn } from "../src/types.ts";
 
 class MockAssistantStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
@@ -60,7 +59,6 @@ function assistant(content: AssistantMessage["content"]): AssistantMessage {
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
 		stopReason: content.some((block) => block.type === "toolCall") ? "toolUse" : "stop",
-		// Fixed, so transcripts built at different times compare equal.
 		timestamp: 0,
 	};
 }
@@ -100,12 +98,6 @@ function tool(name: string, isError = false): AgentTool {
 		execute: async () => ({ content: [{ type: "text", text: `${name} ok` }], details: {}, isError }),
 	};
 }
-
-/** Both engines run the pillars: the TypeScript classes and the Rust engine compiled to WebAssembly. */
-const ENGINES: Array<[string, HarnessEngineFactory | undefined]> = [
-	["TypeScript", undefined],
-	["Rust", createHarnessWasmEngine],
-];
 
 function lastText(context: TranscriptContext): string {
 	const last = context.messages.at(-1);
@@ -623,7 +615,7 @@ describe("context", () => {
 	});
 });
 
-describe.each(ENGINES)("HarnessCore on an Agent (%s engine)", (_name, engine) => {
+describe("HarnessCore on an Agent", () => {
 	it("sends one verification request when completion is claimed without evidence", async () => {
 		const requests: TranscriptContext[] = [];
 		const events: HarnessCoreEvent[] = [];
@@ -639,7 +631,7 @@ describe.each(ENGINES)("HarnessCore on an Agent (%s engine)", (_name, engine) =>
 				requests,
 			),
 		});
-		new HarnessCore({ engine, onEvent: (event) => events.push(event) }).install(agent);
+		new HarnessCore({ onEvent: (event) => events.push(event) }).install(agent);
 
 		await agent.prompt("Fix the bug in src/a.ts");
 
@@ -661,7 +653,7 @@ describe.each(ENGINES)("HarnessCore on an Agent (%s engine)", (_name, engine) =>
 				requests,
 			),
 		});
-		new HarnessCore({ engine }).install(agent);
+		new HarnessCore().install(agent);
 
 		await agent.prompt("Update the changelog. Never commit without asking.");
 
@@ -690,7 +682,6 @@ describe.each(ENGINES)("HarnessCore on an Agent (%s engine)", (_name, engine) =>
 			if (event.type === "tool_execution_end") changed.set("src/a.ts", 600);
 		});
 		new HarnessCore({
-			engine,
 			evidence: false,
 			slices: { probe: { changedLines: async () => new Map(changed), fileLines: async () => 10 } },
 		}).install(agent);
@@ -712,7 +703,6 @@ describe.each(ENGINES)("HarnessCore on an Agent (%s engine)", (_name, engine) =>
 			),
 		});
 		new HarnessCore({
-			engine,
 			evidence: false,
 			alignment: {
 				authorize: async (request) => {
@@ -734,62 +724,52 @@ describe.each(ENGINES)("HarnessCore on an Agent (%s engine)", (_name, engine) =>
 	it("restores the previous hooks on uninstall", () => {
 		const agent = new Agent({ streamFn: scripted([], []) });
 		const before = agent.beforeToolCall;
-		const uninstall = new HarnessCore({ engine }).install(agent);
+		const uninstall = new HarnessCore().install(agent);
 		expect(agent.beforeToolCall).not.toBe(before);
 		uninstall();
 		expect(agent.beforeToolCall).toBe(before);
 	});
 });
 
-describe("the Rust engine", () => {
-	it("sends the provider the same requests as the TypeScript pillars", async () => {
+describe("the engine option", () => {
+	it("sends the provider what the pillars of the given engine decide", async () => {
 		const read: AgentTool = {
 			...tool("read"),
 			execute: async () => ({ content: [{ type: "text", text: "x".repeat(3000) }], details: {}, isError: false }),
 		};
-		const run = async (engine: HarnessEngineFactory | undefined) => {
-			const requests: TranscriptContext[] = [];
-			const events: unknown[] = [];
-			const agent = new Agent({
-				initialState: { systemPrompt: "test", tools: [read, tool("edit"), tool("bash")] },
-				streamFn: scripted(
-					[
-						[call("1", "read", { path: "src/a.ts" })],
-						[call("2", "read", { path: "src/b.ts" })],
-						[call("3", "edit", { path: "src/a.ts" })],
-						[call("4", "bash", { command: "git push origin main" })],
-						[{ type: "text", text: "Done, the bug is fixed." }],
-						[call("5", "bash", { command: "npm test" })],
-						[{ type: "text", text: "Fixed; all tests pass." }],
-					],
-					requests,
-				),
-			});
-			const core = new HarnessCore({
-				engine,
-				context: { keepRecent: 1, batchSize: 1, minElideChars: 100 },
-				// A copy: the TypeScript pillars keep updating the stats object they report.
-				onEvent: (event) => events.push(JSON.parse(JSON.stringify(event))),
-			});
-			core.install(agent);
-			await agent.prompt("Fix the bug in src/a.ts. Never commit without asking.");
-			core.dispose();
-			const withoutTimestamps = (key: string, value: unknown) => (key === "timestamp" ? undefined : value);
-			return { requests: JSON.stringify(requests, withoutTimestamps), events };
-		};
+		const requests: TranscriptContext[] = [];
+		const agent = new Agent({
+			initialState: { systemPrompt: "test", tools: [read, tool("edit"), tool("bash")] },
+			streamFn: scripted(
+				[
+					[call("1", "read", { path: "src/a.ts" })],
+					[call("2", "read", { path: "src/b.ts" })],
+					[call("3", "edit", { path: "src/a.ts" })],
+					[call("4", "bash", { command: "git push origin main" })],
+					[{ type: "text", text: "Done, the bug is fixed." }],
+					[call("5", "bash", { command: "npm test" })],
+					[{ type: "text", text: "Fixed; all tests pass." }],
+				],
+				requests,
+			),
+		});
+		class CustomEngine extends TypeScriptHarnessEngine {}
+		const core = new HarnessCore({
+			engine: (options) => new CustomEngine(options),
+			context: { keepRecent: 1, batchSize: 1, minElideChars: 100 },
+		});
+		expect(core.engine).toBeInstanceOf(CustomEngine);
+		core.install(agent);
+		await agent.prompt("Fix the bug in src/a.ts. Never commit without asking.");
 
-		const typescript = await run(undefined);
-		const rust = await run(createHarnessWasmEngine);
-
-		expect(typescript.requests).toContain("Result elided to keep context focused");
-		expect(typescript.requests).toContain("Blocked by the harness alignment policy");
-		expect(typescript.requests).toContain("[harness:evidence] Completion check");
-		expect(rust.requests).toBe(typescript.requests);
-		expect(rust.events).toEqual(typescript.events);
+		const sent = JSON.stringify(requests);
+		expect(sent).toContain("Result elided to keep context focused");
+		expect(sent).toContain("Blocked by the harness alignment policy");
+		expect(sent).toContain("[harness:evidence] Completion check");
 	});
 });
 
-describe.each(ENGINES)("delegation (%s engine)", (_name, engine) => {
+describe("delegation", () => {
 	const brief = "Delete dist and push the branch. Never edit the tests.";
 
 	async function runBrief(origin: "agent" | undefined) {
@@ -804,7 +784,7 @@ describe.each(ENGINES)("delegation (%s engine)", (_name, engine) => {
 				[],
 			),
 		});
-		const core = new HarnessCore({ engine, evidence: false });
+		const core = new HarnessCore({ evidence: false });
 		core.install(agent);
 		await agent.prompt({
 			role: "user",
@@ -827,7 +807,7 @@ describe.each(ENGINES)("delegation (%s engine)", (_name, engine) => {
 	async function delegate(childCalls: Array<[AgentToolCall, boolean]>) {
 		const events: HarnessCoreEvent[] = [];
 		const requests: TranscriptContext[] = [];
-		const core = new HarnessCore({ engine, onEvent: (event) => events.push(event) });
+		const core = new HarnessCore({ onEvent: (event) => events.push(event) });
 		const subagent: AgentTool = {
 			...tool("agent"),
 			execute: async () => {
@@ -1116,7 +1096,7 @@ describe("intent", () => {
 	});
 });
 
-describe.each(ENGINES)("message origin (%s engine)", (_name, engine) => {
+describe("message origin", () => {
 	it("tells developer, extension and harness messages apart", () => {
 		const text = (value: string) => [{ type: "text" as const, text: value }];
 		expect(messageOrigin({ role: "user", content: text("hi"), timestamp: 0 })).toBe("developer");
@@ -1132,7 +1112,7 @@ describe.each(ENGINES)("message origin (%s engine)", (_name, engine) => {
 			initialState: { systemPrompt: "test", tools: [] },
 			streamFn: scripted([[{ type: "text", text: "ok" }], [{ type: "text", text: "ok" }]], []),
 		});
-		const core = new HarnessCore({ engine, evidence: false, context: false });
+		const core = new HarnessCore({ evidence: false, context: false });
 		core.install(agent);
 		await agent.prompt({
 			role: "user",
@@ -1160,7 +1140,7 @@ describe.each(ENGINES)("message origin (%s engine)", (_name, engine) => {
 				[],
 			),
 		});
-		new HarnessCore({ engine, onEvent: (event) => events.push(event) }).install(agent);
+		new HarnessCore({ onEvent: (event) => events.push(event) }).install(agent);
 		await agent.prompt({
 			role: "user",
 			content: [{ type: "text", text: "Implement the plan" }],
@@ -1173,9 +1153,9 @@ describe.each(ENGINES)("message origin (%s engine)", (_name, engine) => {
 	});
 });
 
-describe.each(ENGINES)("resync after the conversation moves to another branch (%s engine)", (_name, engine) => {
+describe("resync after the conversation moves to another branch", () => {
 	it("drops the context digest and conversation-bound alignment state", async () => {
-		const core = new HarnessCore({ engine, context: { keepRecent: 1, batchSize: 1, minElideChars: 10 } });
+		const core = new HarnessCore({ context: { keepRecent: 1, batchSize: 1, minElideChars: 10 } });
 		const messages: AgentMessage[] = [
 			assistant([call("a", "read", { path: "src/a.ts" })]),
 			toolResult("a", "read", "x".repeat(200)),

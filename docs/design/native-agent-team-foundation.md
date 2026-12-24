@@ -23,7 +23,7 @@ Phase 0 (delivery of the VS Code extension) and phases 6 and 7 (background proce
 
 | Decision | Reason |
 |---|---|
-| The Rust port stops: no new Rust work, and no CI gate removed | The harness engine in Rust stays in use; the rest of the port has no user |
+| The Rust port stops: no new Rust work, and no CI gate removed. Replaced on 2026-12-23: the port and its CI gates are removed, and the harness runs only in TypeScript | TypeScript already implements the harness rules, and the rest of the port has no user |
 | Existing defects are fixed first, in their own pull request | They exist with or without the team |
 | Shipped agents become a source in phase 3 | The current ones contain unfilled fields such as `{{CODE_DIFF}}` |
 | `ask_user` comes in phase 5 | The VS Code extension cannot show such a question yet |
@@ -41,7 +41,7 @@ Phase 0 (delivery of the VS Code extension) and phases 6 and 7 (background proce
 | Definition | A Markdown file that describes an agent: YAML fields, then the system prompt. Format, folders and precedence are in `docs/subagents.md` |
 | Main session, subagent | The session the user talks to, and a separate session started by the `agent` tool |
 | Extension | A module that registers tools, commands and event handlers in Relay. The VS Code extension is a different product and is always called that |
-| Harness | The code that enforces the user's constraints, asks for authorization and checks evidence before a completion report (`packages/agent/src/harness`). Its rules run in Rust by default and in TypeScript as a fallback; tests keep both equal |
+| Harness | The code that enforces the user's constraints, asks for authorization and checks evidence before a completion report (`packages/agent/src/harness`). Its rules run in TypeScript; the Rust engine was removed on 2026-12-23 |
 | Context files | `AGENTS.md`, `CLAUDE.md` and similar files that Relay adds to the prompt |
 | Model-invocable skill | A skill without `disable-model-invocation: true` |
 | Codemode | An optional tool that lets the model call other tools from a script. In mode `on` tools are also declared to the model; in mode `only` most are reachable only from scripts |
@@ -147,9 +147,9 @@ Behavior around the tool:
 - **Terminal.** A collapsed call is one line like the one `read` shows for a `SKILL.md`, with the skill's name: `[skill] <name> (<key> to expand)`. Expanded, the line has no hint and the whole result follows. A failed call also shows its error, at most ten lines while collapsed, as `read` does. Relay's default would print the arguments and the first ten lines.
 - **Prompt.** Today the skills section appears when `read` or `bash` is active and tells the model to open the file (`src/core/system-prompt.ts:177-181`). When `skill` is active, its second line becomes `Use the skill tool to load a skill when the task matches its description.` The rest stays, `<location>` included, so with `read` or `bash` the model can still open the file. Without `skill` the text stays byte-identical.
 - **Replacing it.** Another extension that registers a tool named `skill` replaces the built-in one, with the existing warning (`src/core/resource-loader.ts:120-151`). The prompt depends only on the tool's name. If the replacement does not load Relay's skills, the model still has their paths. Subagents load no extensions and use the built-in tool.
-- **Skill text is not the user speaking.** The harness takes constraints from the user's messages, and approvals from those messages or the authorization dialog. `HarnessCore` selects the messages by origin before it calls either engine (`packages/agent/src/harness/harness-core.ts:275-287`), and only user-role messages have an origin (`packages/agent/src/harness/text.ts:26-30`). A tool result therefore states no constraint and approves nothing.
+- **Skill text is not the user speaking.** The harness takes constraints from the user's messages, and approvals from those messages or the authorization dialog. `HarnessCore` selects the messages by origin before it calls the engine (`packages/agent/src/harness/harness-core.ts:275-287`), and only user-role messages have an origin (`packages/agent/src/harness/text.ts:26-30`). A tool result therefore states no constraint and approves nothing.
 - **`/skill:` is different.** Its block is inside the user's message, where the harness removes it as a tagged block (`text.ts:41-46`). At `6198b45` a literal `</skill>`, an open code fence followed by another fence in the arguments, or two code fences in the skill's path can defeat that removal. The defect branch fixes it.
-- **Known limit.** By default Relay always keeps the six latest tool results. Once six older ones have 1,500 characters or more, it replaces all of those with short stubs (`crates/harness-core/src/context.rs:223-246`). A skill can be among them. The stub names the call and tells the model to run it again. Skills loaded with `read` already behave this way.
+- **Known limit.** By default Relay always keeps the six latest tool results. Once six older ones have 1,500 characters or more, it replaces all of those with short stubs (`packages/agent/src/harness/context.ts:93-95,174-208`). A skill can be among them. The stub names the call and tells the model to run it again. Skills loaded with `read` already behave this way.
 
 ### 2. Definition fields
 
@@ -231,6 +231,8 @@ The 25 agents planned for phase 3 need 6,629 characters and stay whole. The 74 g
 - **When it is built.** `before_agent_start` loads the definitions and sets the section on every prompt, as the MCP extension does with its server list (`src/extensions/mcp/index.ts:1060-1068`). The list therefore matches what `agent` runs, also after `/reload`. An unchanged list sends nothing (`agent-session.ts:1759-1763`). A changed one is sent again, and a provider that takes no system messages in mid-conversation then loses its cached prompt. Loading 100 definitions of 15 KB took about 40 ms. A run started by an extension with `triggerTurn` has no `before_agent_start`: after its first tool call the section is missing until the next prompt, as `mcp_servers` is.
 
 ### 5. CI parity with the Rust port
+
+Replaced on 2026-12-23: the Rust port and its tests are removed. The TypeScript tests stay, in `packages/{ai,agent,coding-agent}/test/recorded/`, and compare the code with the recorded files in the `files/` folders there, which `npm run record` rewrites. The rest of this document uses the old names: `test/parity/`, `crates/fixtures/` and `npm run parity:record`.
 
 `crates/harness-core`, compiled to WebAssembly, runs in every session by default. The `crates/relay-*` crates port the rest of the agent; no shipped code uses them. CI still runs their tests, which compare them with *recorded files*: files under `crates/` that hold what the TypeScript code does. A change to recorded behavior therefore fails CI unless the Rust code changes too.
 

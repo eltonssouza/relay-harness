@@ -19,7 +19,7 @@ import { createTestExtensionsResult, createTestResourceLoader } from "../utiliti
 import { createHarness, createTestUiContext, getToolResult, getUserTexts, type Harness } from "./harness.ts";
 
 /** general-agents' routing catalog, as the router tests use it. */
-const ROUTE_FILE = fileURLToPath(new URL("../../../../crates/harness-core/tests/fixtures/route.json", import.meta.url));
+const ROUTE_FILE = fileURLToPath(new URL("../harness-bench/route.json", import.meta.url));
 
 /** Text of the newest message of a request, harness state included. */
 function lastMessageText(context: TranscriptContext): string {

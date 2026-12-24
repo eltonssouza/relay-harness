@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Writes `crates/harness-core/tests/fixtures/route.json`: general-agents' routing catalog and
+ * Writes `packages/coding-agent/test/harness-bench/route.json`: general-agents' routing catalog and
  * Portuguese alias table, and what its `scripts/route.py` answers for the orchestrator's own
- * routing cases. `tests/route.rs` and `harness-wasm.test.ts` hold the Rust router to these answers.
+ * routing cases. `route-agent.test.ts` holds the `route_agent` tool to these answers.
  *
  *   npm run harness:route-golden -- <general-agents checkout>
  *
- * Needs Python 3.12 or later (its `sum()` of floats is compensated, which the port follows). The
- * cases are read from `tests/run_script_tests.py` with `ast`, so the test file is not executed.
+ * Needs Python 3.12 or later. The cases are read from `tests/run_script_tests.py` with `ast`, so
+ * the test file is not executed.
  */
 
 import { execFileSync } from "node:child_process";
@@ -17,7 +17,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const OUTPUT = join(ROOT, "crates", "harness-core", "tests", "fixtures", "route.json");
+const OUTPUT = join(ROOT, "packages", "coding-agent", "test", "harness-bench", "route.json");
 
 const checkout = process.argv[2];
 if (!checkout) {

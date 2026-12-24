@@ -1,4 +1,4 @@
-import { type AgentTool, TypeScriptHarnessEngine } from "@relay-harness/agent-core";
+import type { AgentTool } from "@relay-harness/agent-core";
 import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@relay-harness/ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -32,7 +32,6 @@ describe("AgentSession harness core", () => {
 
 	afterEach(() => {
 		while (harnesses.length > 0) harnesses.pop()?.cleanup();
-		vi.unstubAllEnvs();
 	});
 
 	async function create(
@@ -365,19 +364,5 @@ describe("AgentSession harness core", () => {
 		await harness.session.prompt("Tidy the code, but ask before anything unusual.");
 
 		expect(calls).toEqual(["edit:src/a.ts"]);
-	});
-
-	it("runs the Rust engine unless RELAY_HARNESS_ENGINE is typescript", async () => {
-		const { harness } = await create();
-		expect(harness.session.harnessCore.core.engine).not.toBeInstanceOf(TypeScriptHarnessEngine);
-		harness.setResponses([fauxAssistantMessage("Done.")]);
-		await harness.session.prompt("Fix the parser. Never use any in the new code.");
-		expect(harness.session.harnessCore.core.engine.constraints().map((c) => c.text)).toEqual([
-			"Never use any in the new code.",
-		]);
-
-		vi.stubEnv("RELAY_HARNESS_ENGINE", "typescript");
-		const { harness: fallback } = await create();
-		expect(fallback.session.harnessCore.core.engine).toBeInstanceOf(TypeScriptHarnessEngine);
 	});
 });

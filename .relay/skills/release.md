@@ -15,7 +15,7 @@ Always run the complete local CI before every commit and before opening or updat
 bash ./ci.sh
 ```
 
-On Windows, run it from Git Bash, not the WSL launcher. Require all gates to pass: `npm ci --ignore-scripts`, `npm run build`, `npm run check`, the Cargo gates (`cargo fmt`, `cargo clippy`, `cargo test`, including `relay-desktop`), and `./test.sh`. If any gate fails, do not commit or open/update the pull request; fix the cause and rerun the entire CI. Any later source change requires a new complete run. Never substitute `npm test` for `./test.sh`.
+On Windows, run it from Git Bash, not the WSL launcher. Require all gates to pass: `npm ci --ignore-scripts`, `npm run build`, `npm run check`, the Cargo gates for `relay-desktop`, the desktop app's shell (`cargo fmt`, `cargo clippy`, `cargo test`), and `./test.sh`. If any gate fails, do not commit or open/update the pull request; fix the cause and rerun the entire CI. Any later source change requires a new complete run. Never substitute `npm test` for `./test.sh`.
 
 **Lockstep versioning**: all packages share one version; every release updates all together. `patch` = fixes + additions, `minor` = breaking changes. No major releases.
 

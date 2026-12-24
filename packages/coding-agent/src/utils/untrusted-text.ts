@@ -4,9 +4,9 @@ import { stripAnsi } from "./ansi.ts";
 import { sanitizeBinaryOutput } from "./shell.ts";
 
 /**
- * Most characters of one file in the developer's message, as `renderTaggedBlock` counts them. The harness
- * finds where a block ends with one regular expression search, and the Rust engine traps, for the rest of
- * the process, when a search passes about 1,000,000 characters.
+ * Most characters of one `@file` in the developer's message, as `renderTaggedBlock` counts them. The
+ * whole text goes to the model, and 900,000 characters are about 225,000 tokens; the `read` tool reads a
+ * longer file in parts.
  */
 export const MAX_BLOCK_CHARS = 900_000;
 

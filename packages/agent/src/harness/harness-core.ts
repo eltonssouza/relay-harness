@@ -88,10 +88,7 @@ export interface HarnessCoreOptions {
 	workspace?: ClassifyContext;
 	/** Observer for pillar decisions, for UI, logs, and telemetry. Must not throw. */
 	onEvent?: (event: HarnessCoreEvent) => void;
-	/**
-	 * The engine that runs the pillars. Default: the TypeScript pillars. The Rust engine is
-	 * `createHarnessWasmEngine` from `@relay-harness/agent-core/harness-wasm`.
-	 */
+	/** The engine that runs the pillars. Default: {@link TypeScriptHarnessEngine}. */
 	engine?: HarnessEngineFactory;
 }
 

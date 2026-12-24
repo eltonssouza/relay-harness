@@ -7,7 +7,6 @@
 import { chip, element, toolSummary } from "./render.ts";
 
 export interface HarnessSnapshot {
-	engine: string;
 	pillars: { alignment: boolean; evidence: boolean; context: boolean };
 	constraints: Array<{ id: string; text: string }>;
 	corrections: Array<{ text: string }>;
@@ -141,8 +140,7 @@ export class HarnessPanel {
 				),
 			);
 		}
-		const engine = element("div", "engine muted", `Harness engine: ${snapshot.engine}`);
-		this.harness.replaceChildren(...sections, engine);
+		this.harness.replaceChildren(...sections);
 	}
 
 	/** A subagent started: one row under Agents with its type and task. */

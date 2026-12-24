@@ -1,29 +1,29 @@
 /**
- * The `route_agent` tool: general-agents' deterministic router (`scripts/route.py`) running in
- * the Rust harness core, so an orchestrator routes without Python. It reads the routing catalog
- * and Portuguese alias table that the installed package ships (`scripts/catalog.json`,
- * `scripts/vocab_pt.json`) and answers what `route.py --json` prints.
+ * The `route_agent` tool: general-agents' deterministic router (`router.ts`), so an orchestrator
+ * routes without Python. It reads the routing catalog and Portuguese alias table that the installed
+ * package ships (`scripts/catalog.json`, `scripts/vocab_pt.json`) and answers what
+ * `route.py --json` prints.
  */
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { callHarnessWasm } from "@relay-harness/agent-core/harness-wasm";
 import { Type } from "typebox";
 import { defineTool } from "../../core/extensions/types.ts";
 import { type DefinitionSource, isJsonObject } from "./definitions.ts";
+import { type RouteAgent, type RouteVocabulary, rankAgents } from "./router.ts";
 
 export interface RouterData {
 	/** The package that ships the router data. */
 	packageRoot: string;
-	agents: unknown[];
-	vocabulary: { words: Array<[string, unknown]>; phrases: Array<[string, unknown]> };
+	agents: RouteAgent[];
+	vocabulary: RouteVocabulary;
 }
 
 /** The agents of `catalog.json`; throws when the router could not use them. */
-function readAgents(file: string): unknown[] {
+function readAgents(file: string): RouteAgent[] {
 	const catalog: unknown = JSON.parse(readFileSync(file, "utf8"));
 	const agents = isJsonObject(catalog) ? catalog.agents : undefined;
-	const usable = (agent: unknown) =>
+	const usable = (agent: unknown): agent is RouteAgent =>
 		isJsonObject(agent) && ["name", "description", "domain"].every((field) => typeof agent[field] === "string");
 	if (!Array.isArray(agents) || !agents.every(usable)) {
 		throw new Error("`agents` must be a list of objects with `name`, `description` and `domain`");
@@ -32,7 +32,7 @@ function readAgents(file: string): unknown[] {
 }
 
 /** The alias tables of `vocab_pt.json`; throws when one is not an object. */
-function readVocabulary(file: string): RouterData["vocabulary"] {
+function readVocabulary(file: string): RouteVocabulary {
 	const vocabulary: unknown = JSON.parse(readFileSync(file, "utf8"));
 	const { words = {}, phrases = {} } = isJsonObject(vocabulary) ? vocabulary : { words: null };
 	if (!isJsonObject(words) || !isJsonObject(phrases)) throw new Error("`words` and `phrases` must be objects");
@@ -76,14 +76,23 @@ const RouteParams = Type.Object({
 
 /** Rank the catalog's agents for a request, as `route.py --json` does. */
 export function routeRequest(data: RouterData, request: string, top = 5, domain?: string): unknown {
-	return callHarnessWasm({
-		method: "routeAgents",
-		agents: data.agents,
-		vocabulary: data.vocabulary,
-		query: request,
-		top,
-		...(domain ? { domain } : {}),
-	});
+	const { query, clearSpecialist, candidates } = rankAgents(data.agents, data.vocabulary, request, top, domain);
+	return {
+		query,
+		clear_specialist: clearSpecialist,
+		candidates: candidates.map(({ agent, score, strength, terms, exclusionAlert }) => ({
+			name: agent.name,
+			score,
+			strength,
+			domain: agent.domain,
+			kind: agent.kind ?? null,
+			model: agent.model === undefined ? {} : agent.model,
+			path: agent.path ?? null,
+			can_edit: agent.can_edit ?? null,
+			terms,
+			exclusion_alert: exclusionAlert,
+		})),
+	};
 }
 
 /** The `route_agent` tool over the router data `data` returns when it runs. */
