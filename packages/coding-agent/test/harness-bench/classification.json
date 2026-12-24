@@ -1774,8 +1774,11 @@
 		},
 		{
 			"command": "echo x > /tmp/out.txt && echo y > ~/notes.txt",
-			"kind": "execute",
-			"operations": [],
+			"kind": "external",
+			"reason": "writes outside the workspace",
+			"operations": [
+				"write-outside"
+			],
 			"deletionTargets": null
 		},
 		{
@@ -1789,8 +1792,11 @@
 		},
 		{
 			"command": "echo x > /work/other/a.ts",
-			"kind": "execute",
-			"operations": [],
+			"kind": "external",
+			"reason": "writes outside the workspace",
+			"operations": [
+				"write-outside"
+			],
 			"deletionTargets": null
 		},
 		{
@@ -2108,7 +2114,8 @@
 			"kind": "external",
 			"reason": "writes a shell, credential or system configuration file",
 			"operations": [
-				"config-write"
+				"config-write",
+				"write-outside"
 			],
 			"deletionTargets": null
 		},
@@ -2358,6 +2365,10 @@
 		{
 			"command": "move /Y a.txt C:\\temp\\a.txt",
 			"kind": "execute",
+			"writes": [
+				"a.txt",
+				"C:tempa.txt"
+			],
 			"operations": [],
 			"deletionTargets": null
 		},

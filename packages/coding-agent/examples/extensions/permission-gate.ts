@@ -22,9 +22,12 @@ export default function (relay: ExtensionAPI) {
 				return { block: true, reason: "Dangerous command blocked (no UI for confirmation)" };
 			}
 
-			const choice = await ctx.ui.select(`⚠️ Dangerous command:\n\n  ${command}\n\nAllow?`, ["Yes", "No"]);
+			// `authorization` selects "No" first and wants the command read to the end.
+			const confirmed = await ctx.ui.confirm("⚠️ Dangerous command", `\n  ${command}\n\nAllow?`, {
+				authorization: true,
+			});
 
-			if (choice !== "Yes") {
+			if (!confirmed) {
 				return { block: true, reason: "Blocked by user" };
 			}
 		}

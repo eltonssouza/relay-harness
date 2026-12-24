@@ -106,6 +106,7 @@ export type {
 	ExtensionRuntime,
 	ExtensionShortcut,
 	ExtensionToolContext,
+	ExtensionUIConfirmOptions,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 	ExtensionVirtualModel,

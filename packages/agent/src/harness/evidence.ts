@@ -300,15 +300,16 @@ export class EvidenceLedger {
 				if (path !== undefined) this.changed.add(path);
 			}
 		};
-		if (isMutation(effect.kind) && !isError) record(effect.paths, endedAt);
+		const kind = effect.workspaceKind ?? effect.kind;
+		if (isMutation(kind) && !isError) record(effect.paths, endedAt);
 		// Files a shell command edited before its own check: the check can cover them, so they count from
 		// the command's start and the check from just after. A failed check still ran after the edit;
 		// any other failed command may not have reached it.
-		if (effect.writes && (!isError || effect.kind === "verify")) {
-			record(effect.writes, effect.kind === "verify" ? startedAt : endedAt);
+		if (effect.writes && (!isError || kind === "verify")) {
+			record(effect.writes, kind === "verify" ? startedAt : endedAt);
 		}
-		if (effect.kind === "execute" && !isError) this.opaqueEffects++;
-		if (effect.kind === "verify") {
+		if (kind === "execute" && !isError) this.opaqueEffects++;
+		if (kind === "verify") {
 			const command = effect.command ?? "";
 			const empty = !isError && EMPTY_RUN.some((pattern) => pattern.test(output));
 			this.verifications.push({

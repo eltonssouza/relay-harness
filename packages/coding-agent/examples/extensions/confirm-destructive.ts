@@ -15,6 +15,7 @@ export default function (relay: ExtensionAPI) {
 			const confirmed = await ctx.ui.confirm(
 				"Clear session?",
 				"This will delete all messages in the current session.",
+				{ authorization: true },
 			);
 
 			if (!confirmed) {

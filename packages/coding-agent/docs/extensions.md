@@ -171,7 +171,7 @@ relay.on("tool_call", async (event, ctx) => {
   const needsApproval =
     hints?.destructiveHint === true ||
     (!hints?.readOnlyHint && ((hints?.destructiveHint ?? true) || (hints?.openWorldHint ?? true)));
-  if (needsApproval && !(await ctx.ui.confirm("Allow tool call?", event.toolName))) {
+  if (needsApproval && !(await ctx.ui.confirm("Allow tool call?", event.toolName, { authorization: true }))) {
     return { block: true, reason: `${event.toolName} was not approved` };
   }
 });
@@ -243,6 +243,7 @@ Register an entry or message renderer when custom stored content should appear i
 
 `ctx.ui` provides dialogs, notifications, status text, widgets, titles, editor access, and custom components.
 Use `ctx.ui.custom()` only when the interaction needs its own rendering and input.
+When "Yes" lets something risky run, pass `{ authorization: true }` to `ctx.ui.confirm()`: the terminal then selects "No" first and accepts "Yes" only once the end of the message was on screen. Meanwhile it draws no overlay but the one that has the focus. RPC clients get the same request with or without it.
 See [Terminal UI](tui.md) for component, focus, overlay, theme, and performance guidance.
 
 Extensions load in interactive, RPC, JSON, and print modes.

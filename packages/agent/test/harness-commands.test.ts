@@ -5,6 +5,7 @@ import {
 	classifyCommand,
 	deletionTargets,
 	normalizePath,
+	type RiskyOperation,
 	relativeToRoot,
 	riskyOperations,
 } from "../src/harness/effects.ts";
@@ -158,20 +159,25 @@ describe("the rules for risky commands", () => {
 	it.each(Object.entries(REFERENCE))("classify as their first definition: %s", (_group, { rules, words }) => {
 		const differences: string[] = [];
 		const found = new Set<string>();
+		let compared = 0;
 		for (const command of texts([...words, ...words, ...SEPARATORS], 15_000)) {
 			const matching = rules.filter(([, , pattern]) => pattern.test(command));
 			const operations = [...new Set(matching.map(([operation]) => operation))].sort();
 			for (const [, , pattern] of matching) found.add(pattern.source);
-			if (
-				classifyCommand(command).reason !== matching[0]?.[1] ||
-				riskyOperations(command).sort().join() !== operations.join()
-			) {
-				differences.push(command);
-			}
+			const read = riskyOperations(command);
+			// Quotes, line continuations and options in another place hide a deletion or another rule from its expression.
+			const mayHide =
+				/['"\\\n]/.test(command) || (/\b(?:rm|remove-item)\b/i.test(command) && read.includes("delete"));
+			const isSame = mayHide
+				? operations.every((operation) => read.includes(operation as RiskyOperation))
+				: classifyCommand(command).reason === matching[0]?.[1] && read.sort().join() === operations.join();
+			if (!isSame) differences.push(command);
+			if (!mayHide) compared++;
 		}
 		expect(differences).toEqual([]);
 		// Every expression has to match some of the commands, or the comparison says nothing about it.
 		expect(found.size).toBe(rules.length);
+		expect(compared).toBeGreaterThan(5_000);
 	});
 
 	it.each<[string, string, string | undefined]>([
@@ -206,13 +212,17 @@ describe("the files a command writes", () => {
 		};
 		return comparable(path) === comparable(root) || comparable(path).startsWith(`${comparable(root)}/`);
 	};
+	/** Whether a path is on another machine: `//server/share` on Windows. */
+	const isShare = (path: string, cwd = "") => /^\/\/[^/]/.test(path) && cwd.startsWith("C:");
 	const inWorkspace = (path: string, { cwd, tempDir }: ClassifyContext) => {
 		const text = path.replace(/\\/g, "/");
-		if (text.startsWith("/dev/") || text === "~" || text.startsWith("~/")) return false;
+		if (text === "~" || text.startsWith("~/")) return false;
 		if (!absolute(text)) return true;
+		if (isShare(text, cwd)) return false;
+		if (normalizePath(text).startsWith("/dev/")) return false;
 		if (cwd && isWithin(text, cwd)) return true;
 		const temporary = ["/tmp/", "/var/tmp/", "/private/tmp/", "/private/var/folders/"].some((root) =>
-			normalizePath(text).startsWith(root),
+			`${normalizePath(text)}/`.startsWith(root),
 		);
 		return !temporary && !(tempDir !== undefined && isWithin(text, tempDir)) && !cwd;
 	};
@@ -227,6 +237,43 @@ describe("the files a command writes", () => {
 			else base = [base, target.replace(/^\.\//, "").replace(/\/+$/, "")].filter(Boolean).join("/");
 		}
 		return base;
+	};
+
+	/**
+	 * Whether a command writes to a device or outside the workspace. It runs after the `cd` commands with a plain
+	 * path before the first other command, and else in every directory that the ones that worked can lead to.
+	 */
+	const writesOutside = (commands: readonly string[][], { cwd, home, tempDir }: ClassifyContext) => {
+		const roots = [cwd, tempDir, "/tmp", "/var/tmp", "/private/tmp", "/private/var/folders"];
+		const workspace = (cwd ?? "").replace(/\\/g, "/");
+		let directories: Array<string | undefined> = [workspace];
+		let [isPlain, isCertain] = [true, true];
+		return commands.some(([name, ...paths]) => {
+			const placesFrom = (directory: string | undefined) =>
+				paths.map((path) => {
+					if (path === "~" || path.startsWith("~/"))
+						return home ? `${home}${path.slice(1)}` : `/no-home/a/b/c${path.slice(1)}`;
+					if (/^~[\w.-]/.test(path)) return "/another-home/a/b/c";
+					if (absolute(path)) return isShare(path, cwd) ? "/server/share/a/b/c" : normalizePath(path);
+					if (directory === undefined) return undefined;
+					return directory ? normalizePath(`${directory}/${path}`) : path;
+				});
+			const places = (isCertain ? directories.slice(0, 1) : directories).flatMap(placesFrom);
+			isPlain &&= name === "cd" && /^(?:[A-Za-z]:(?=\/))?[^~:]+$/.test(paths[0]);
+			if (name === "cd") {
+				const all = [...new Set([...places, ...directories])];
+				directories = all.length > 8 ? [all[0], undefined, workspace] : all;
+				isCertain = isPlain;
+			}
+			return (
+				name === "tee" &&
+				places.some(
+					(path) =>
+						path !== undefined &&
+						(path.startsWith("/dev/") || (cwd && !roots.some((root) => root && isWithin(path, root)))),
+				)
+			);
+		});
 	};
 
 	it("are resolved against the directory before each command", () => {
@@ -269,6 +316,7 @@ describe("the files a command writes", () => {
 		const path = () => Array.from({ length: 1 + below(5) }, () => pieces[below(pieces.length)]).join("");
 		const differences: string[] = [];
 		let outside = 0;
+		let asked = 0;
 		for (let run = 0; run < 15_000; run++) {
 			const commands = Array.from({ length: 1 + below(5) }, () =>
 				below(2) === 0 ? ["cd", path()] : ["tee", ...Array.from({ length: 1 + below(3) }, path)],
@@ -285,11 +333,17 @@ describe("the files a command writes", () => {
 				}
 			});
 			const command = commands.map((argv) => argv.join(" ")).join(" && ");
-			const { writes } = classifyCommand(command, [], context);
-			if (JSON.stringify(writes ?? []) !== JSON.stringify(expected)) differences.push(command);
+			const { kind, writes } = classifyCommand(command, [], context);
+			const isOutside = writesOutside(commands, context);
+			if (isOutside) asked++;
+			// A command that asks still says what it writes in the workspace.
+			if (isOutside !== (kind !== "execute") || JSON.stringify(writes ?? []) !== JSON.stringify(expected)) {
+				differences.push(`${JSON.stringify(context)} ${command}`);
+			}
 		}
 		expect(differences).toEqual([]);
 		expect(outside).toBeGreaterThan(2_500);
+		expect(asked).toBeGreaterThan(2_500);
 	});
 
 	it("may be several directories above a long one", () => {
@@ -301,7 +355,7 @@ describe("the files a command writes", () => {
 		const wrappers = new Set(["env", "time", "sudo", "npx", "exec"]);
 		const strip = (argv: readonly string[]) => {
 			let words = [...argv];
-			for (let guard = 0; guard < 6 && words.length > 0; guard++) {
+			while (words.length > 0) {
 				const skipOptions = () => {
 					while (words.length > 0 && words[0].startsWith("-")) words = words.slice(1);
 				};
@@ -309,8 +363,10 @@ describe("the files a command writes", () => {
 				else if (wrappers.has(words[0])) {
 					words = words.slice(1);
 					skipOptions();
-				} else if (words[0] === "pnpm" && (words[1] === "exec" || words[1] === "dlx")) words = words.slice(2);
-				else if (words[0] === "npm" && words[1] === "exec") {
+				} else if (
+					(words[0] === "pnpm" && words[1] === "dlx") ||
+					(/^p?npm$/.test(words[0]) && words[1] === "exec")
+				) {
 					words = words.slice(2);
 					skipOptions();
 				} else break;

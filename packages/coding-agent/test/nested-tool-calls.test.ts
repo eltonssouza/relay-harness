@@ -23,7 +23,12 @@ function usage(input: number, cost: number): Usage {
 
 function createRunner(
 	tools: AgentTool[],
-	options: { sequential?: boolean; onUpdateEvent?: () => void; onEndEvent?: () => void } = {},
+	options: {
+		sequential?: boolean;
+		onStartEvent?: () => void;
+		onUpdateEvent?: () => void;
+		onEndEvent?: () => void;
+	} = {},
 ) {
 	const events: NestedToolExecutionEvent[] = [];
 	const host: NestedToolCallHost = {
@@ -50,6 +55,7 @@ function createRunner(
 			return { toolCall, result, isError: result.isError === true };
 		},
 		emit: async (event) => {
+			if (event.type === "tool_execution_start") options.onStartEvent?.();
 			if (event.type === "tool_execution_update") options.onUpdateEvent?.();
 			events.push(event);
 			if (event.type === "tool_execution_end") options.onEndEvent?.();
@@ -381,6 +387,28 @@ describe("a nested call whose updates cannot be delivered", () => {
 		await expect(runner.execute("call", "reporting", {}, options)).rejects.toThrow(message);
 		expect(events.filter((event) => event.type === "tool_execution_end")).toHaveLength(1);
 	});
+
+	it("ends a call whose start could not be announced, without running its tool", async () => {
+		const execute = vi.fn(reporting.execute);
+		let isLost = true;
+		const { runner, events } = createRunner([{ ...reporting, execute }], {
+			onStartEvent: () => {
+				if (isLost) lost("listener")();
+			},
+		});
+
+		await expect(runner.execute("call", "reporting", {})).rejects.toThrow("lost the listener");
+
+		expect(execute).not.toHaveBeenCalled();
+		expect(events).toMatchObject([{ type: "tool_execution_end", toolCallId: "call/1", isError: true }]);
+		expect(runner.takeRecord("call")?.calls).toMatchObject({
+			calls: [{ id: "call/1", status: "error", error: "lost the listener" }],
+			complete: true,
+		});
+		// The queue of sequential tools is free for the next call.
+		isLost = false;
+		expect((await runner.execute("call", "reporting", {})).isError).toBe(false);
+	}, 2_000);
 
 	it("does not wait for a caller whose update never settles, and keeps the updates in order", async () => {
 		const { runner, events } = createRunner([reporting]);

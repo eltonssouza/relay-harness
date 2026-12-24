@@ -2170,6 +2170,44 @@ describe("runToolCall", () => {
 		expect(hookCalls).toEqual(["before a", "after a", "before c", "before e", "after e"]);
 	});
 
+	it("lets the tool finish when an update cannot be delivered, and then throws the error", async () => {
+		const unhandled: unknown[] = [];
+		const onUnhandled = (error: unknown) => void unhandled.push(error);
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			let finished = false;
+			const slow: AgentTool = {
+				name: "slow",
+				label: "Slow",
+				description: "Reports an update and goes on",
+				parameters: Type.Object({}),
+				async execute(_toolCallId, _params, _signal, onUpdate) {
+					onUpdate?.({ content: [{ type: "text", text: "partial" }], details: {} });
+					await new Promise((resolve) => setTimeout(resolve, 20));
+					finished = true;
+					return { content: [{ type: "text", text: "done" }], details: {} };
+				},
+			};
+			const run = runToolCall(call("a", "slow", {}), {
+				tools: [slow],
+				assistantMessage,
+				context: { messages: [] },
+				onUpdate: async () => {
+					throw new Error("lost the screen");
+				},
+			});
+			const outcome = await run.then(
+				(value) => JSON.stringify(value.result.content),
+				(error: Error) => error.message,
+			);
+			expect(finished).toBe(true);
+			expect(outcome).toContain("lost the screen");
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+	});
+
 	it("lets afterToolCall replace structured content and drops it when only content is replaced", async () => {
 		const redacted = [{ type: "text" as const, text: "redacted" }];
 		const results = [

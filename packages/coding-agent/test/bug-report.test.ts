@@ -39,6 +39,7 @@ describe("bug report prompt", () => {
 				editorContainer,
 				editor,
 				keybindings,
+				selectorRows: () => 100,
 				showStatus,
 				showError: vi.fn(),
 			});

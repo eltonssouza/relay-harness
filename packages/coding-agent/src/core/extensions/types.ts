@@ -120,6 +120,15 @@ export interface ExtensionUIDialogOptions {
 	timeout?: number;
 }
 
+/** Options of `confirm`. */
+export interface ExtensionUIConfirmOptions extends ExtensionUIDialogOptions {
+	/**
+	 * "Yes" lets something risky run. The terminal selects "No" first, and accepts "Yes" only once the end of
+	 * the message was on screen. The request to an RPC client does not change.
+	 */
+	authorization?: boolean;
+}
+
 /** Placement for extension widgets. */
 export type WidgetPlacement = "aboveEditor" | "belowEditor";
 
@@ -153,7 +162,7 @@ export interface ExtensionUIContext {
 	select(title: string, options: string[], opts?: ExtensionUIDialogOptions): Promise<string | undefined>;
 
 	/** Show a confirmation dialog. */
-	confirm(title: string, message: string, opts?: ExtensionUIDialogOptions): Promise<boolean>;
+	confirm(title: string, message: string, opts?: ExtensionUIConfirmOptions): Promise<boolean>;
 
 	/** Show a text input dialog. */
 	input(title: string, placeholder?: string, opts?: ExtensionUIDialogOptions): Promise<string | undefined>;
