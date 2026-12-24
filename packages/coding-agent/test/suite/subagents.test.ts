@@ -9,7 +9,8 @@ import {
 	type TextContent,
 	type TranscriptContext,
 } from "@relay-harness/ai";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getApiProvider, registerApiProvider, unregisterApiProviders } from "@relay-harness/ai/compat";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ExtensionFactory } from "../../src/core/extensions/types.ts";
 import { loadSkillsFromDir, type Skill } from "../../src/core/skills.ts";
 import type { NormalizedBuildSystemPromptOptions } from "../../src/core/system-prompt.ts";
@@ -21,6 +22,10 @@ import { createHarness, createTestUiContext, getToolResult, getUserTexts, type H
 
 /** general-agents' routing catalog, as the router tests use it. */
 const ROUTE_FILE = fileURLToPath(new URL("../harness-bench/route.json", import.meta.url));
+
+/** Name and description of the 74 general-agents. */
+const generalAgents = () =>
+	(JSON.parse(readFileSync(ROUTE_FILE, "utf8")) as { agents: Array<{ name: string; description: string }> }).agents;
 
 /** Text of the newest message of a request, harness state included. */
 function lastMessageText(context: TranscriptContext): string {
@@ -43,6 +48,10 @@ function systemPrompt(context: TranscriptContext): string {
 		])
 		.join("\n");
 }
+
+/** What the system messages of a request say about the agents, in order: a section, or null when it is removed. */
+const agentSections = (context: TranscriptContext): Array<string | null> =>
+	systemMessages(context).flatMap(({ sections }) => (sections && "agents" in sections ? [sections.agents] : []));
 
 /** Names of the tools a request declares. */
 function toolNames(context: TranscriptContext): string[] {
@@ -73,23 +82,31 @@ describe("subagents", () => {
 		contextFiles?: ContextFile[];
 		skills?: Skill[];
 		extension?: ExtensionFactory;
+		allowedToolNames?: string[];
 		excludedToolNames?: string[];
 	}
 
 	async function setup(
 		agents: Record<string, string>,
 		settings: Record<string, unknown> = {},
-		{ contextFiles = [], skills = [], extension, excludedToolNames }: MainResources = {},
+		{ contextFiles = [], skills = [], extension, allowedToolNames, excludedToolNames }: MainResources = {},
 	): Promise<Harness> {
-		const extensionsResult = await createTestExtensionsResult([
-			{ name: "subagents", factory: subagentsExtension, builtin: true },
-			...(extension ? [extension] : []),
-		]);
+		const loadExtensions = () =>
+			createTestExtensionsResult([
+				{ name: "subagents", factory: subagentsExtension, builtin: true },
+				...(extension ? [extension] : []),
+			]);
+		let extensions = await loadExtensions();
 		const harness = await createHarness({
 			settings,
+			allowedToolNames,
 			excludedToolNames,
 			resourceLoader: {
-				...createTestResourceLoader({ extensionsResult }),
+				...createTestResourceLoader(),
+				getExtensions: () => extensions,
+				reload: async () => {
+					extensions = await loadExtensions();
+				},
 				getSkills: () => ({ skills, diagnostics: [] }),
 				getAgentsFiles: () => ({ agentsFiles: contextFiles, projectAgentsPath: "/project/AGENTS.md" }),
 			},
@@ -766,6 +783,180 @@ describe("subagents", () => {
 			]);
 			expect(prompts[1]).toContain(missing("skill"));
 			expect(prompts[1]).not.toContain("<skills>");
+		});
+	});
+
+	describe("agent list in the prompt", () => {
+		const section = (...names: string[]) =>
+			`<agents>\nAvailable agents:\n${names.map((name) => `- ${name}: ${name} for tests`).join("\n")}\n</agents>`;
+		const scout = definition("scout", "Read", "You are scout.");
+		const zoe = definition("zoe", "Read", "You are zoe.");
+
+		/** Send one prompt and return its request. */
+		async function promptRequest(harness: Harness): Promise<TranscriptContext> {
+			const requests: TranscriptContext[] = [];
+			harness.setResponses([
+				(context) => {
+					requests.push(context);
+					return fauxAssistantMessage("Ok.");
+				},
+			]);
+			await harness.session.prompt("Hello.");
+			expect(requests).toHaveLength(1);
+			return requests[0];
+		}
+
+		/** Reload the session and put back the faux provider, which a reload unregisters. */
+		async function reload(harness: Harness): Promise<void> {
+			const provider = getApiProvider(harness.getModel().api);
+			if (!provider) throw new Error("The faux provider is not registered");
+			await harness.session.reload();
+			registerApiProvider(provider, "faux-after-reload");
+			onTestFinished(() => unregisterApiProviders("faux-after-reload"));
+		}
+
+		/** Start `names` one below the other. Returns each one's prompt, the main session's first. */
+		async function promptsDown(harness: Harness, names: string[]): Promise<string[]> {
+			await harness.session.bindExtensions({});
+			const prompts: string[] = [];
+			harness.setResponses([
+				...[...names, undefined].map((next) => (context: TranscriptContext) => {
+					prompts.push(systemPrompt(context).trim());
+					return next
+						? fauxAssistantMessage(
+								fauxToolCall("agent", { subagent_type: next, description: "Work", prompt: "Do it" }),
+							)
+						: fauxAssistantMessage("Ended.");
+				}),
+				...names.map(() => fauxAssistantMessage("Ended.")),
+			]);
+			await harness.session.prompt("Do it");
+			expect(prompts).toHaveLength(names.length + 1);
+			return prompts;
+		}
+
+		it.each([
+			["by default", undefined],
+			["with agent in allowedToolNames", ["read", "agent"]],
+		])("is in the main session's prompt %s, also after a reload", async (_case, allowedToolNames) => {
+			const harness = await setup({ zoe, scout }, {}, { allowedToolNames });
+			await harness.session.bindExtensions({ uiContext: createTestUiContext() });
+
+			expect(agentSections(await promptRequest(harness))).toEqual([section("scout", "zoe")]);
+
+			rmSync(join(agentHome, "agents", "zoe.md"));
+			await reload(harness);
+			expect(agentSections(await promptRequest(harness))).toEqual([section("scout", "zoe"), section("scout")]);
+		});
+
+		it("is sent again only when it changed, and removed with the last agent", async () => {
+			const harness = await setup({ scout });
+			await harness.session.bindExtensions({});
+			const first = await promptRequest(harness);
+			expect(agentSections(first)).toEqual([section("scout")]);
+
+			const unchanged = await promptRequest(harness);
+			expect(systemMessages(unchanged)).toEqual(systemMessages(first));
+
+			writeFileSync(join(agentHome, "agents", "zoe.md"), zoe);
+			const added = await promptRequest(harness);
+			expect(systemMessages(added)).toHaveLength(systemMessages(first).length + 1);
+			expect(systemMessages(added).at(-1)?.sections).toEqual({ agents: section("scout", "zoe") });
+
+			for (const name of ["scout", "zoe"]) rmSync(join(agentHome, "agents", `${name}.md`));
+			expect(systemMessages(await promptRequest(harness)).at(-1)?.sections).toEqual({ agents: null });
+		});
+
+		it("follows the agent tool when it is turned off and on", async () => {
+			const harness = await setup({ scout });
+			await harness.session.bindExtensions({});
+			const active = harness.session.getActiveToolNames();
+			harness.session.setActiveToolsByName(active.filter((name) => name !== "agent"));
+			expect(agentSections(await promptRequest(harness))).toEqual([]);
+
+			harness.session.setActiveToolsByName(active);
+			expect(agentSections(await promptRequest(harness))).toEqual([section("scout")]);
+
+			harness.session.setActiveToolsByName(active.filter((name) => name !== "agent"));
+			expect(agentSections(await promptRequest(harness))).toEqual([section("scout"), null]);
+		});
+
+		it("removes a list that is already in the options when there is none to show", async () => {
+			const harness = await setup({});
+			await harness.session.bindExtensions({});
+			const options = { cwd: harness.tempDir, sections: { agents: "old" } };
+			const result = await harness.session.extensionRunner.emitBeforeAgentStart("Hello.", undefined, options);
+			expect(result.systemPromptOptions.sections).toEqual({});
+		});
+
+		it("names in a subagent only the agents it can start", async () => {
+			const agents = {
+				lead: definition("lead", "Agent(a)", "You are lead."),
+				a: definition("a", "Agent", "You are a."),
+				z: definition("z", "Read", "You are z."),
+				none: definition("none", "Agent(missing)", "You are none."),
+			};
+			const harness = await setup(agents, { subagents: { maxDepth: 4 } });
+
+			const [main, lead, a, z] = await promptsDown(harness, ["lead", "a", "z"]);
+
+			const all = section("a", "lead", "none", "z");
+			expect(main).toContain(all);
+			const cwd = `Working directory: ${harness.tempDir}`;
+			const end = `\n<cwd>\n${harness.tempDir.replaceAll("\\", "/")}\n</cwd>`;
+			expect(lead).toBe(`You are lead.\n\n${cwd}\n\nAvailable agents:\n- a: a for tests${end}`);
+			expect(a).toBe(`You are a.\n\n${cwd}\n\n${all.replace(/<\/?agents>/g, "").trim()}${end}`);
+			expect(z).toBe(`You are z.\n\n${cwd}${end}`);
+
+			const [, none] = await promptsDown(harness, ["none"]);
+			expect(none).toBe(`You are none.\n\n${cwd}${end}`);
+		});
+
+		it("is not in a subagent at the depth limit", async () => {
+			const harness = await setup({ lead: definition("lead", "Read, Agent", "You are lead.") });
+
+			const [, first, second] = await promptsDown(harness, ["lead", "lead"]);
+
+			expect(first).toContain("Available agents:\n- lead: lead for tests");
+			expect(second).not.toContain("Available agents");
+		});
+
+		it.each([false, true])("has a project agent only in a trusted project (%s)", async (trusted) => {
+			const harness = await setup({ lead: definition("lead", "Agent", "You are lead.") });
+			harness.settingsManager.setProjectTrusted(trusted);
+			const projectAgents = join(harness.tempDir, ".relay", "agents");
+			mkdirSync(projectAgents, { recursive: true });
+			writeFileSync(join(projectAgents, "scout.md"), scout);
+
+			const prompts = await promptsDown(harness, ["lead"]);
+
+			expect(prompts.map((prompt) => prompt.includes("- lead: lead for tests"))).toEqual([true, true]);
+			expect(prompts.map((prompt) => prompt.includes("- scout: scout for tests"))).toEqual([trusted, trusted]);
+		});
+
+		it("stays in the prompt with codemode `only` and 74 agents with long descriptions", async () => {
+			const described = generalAgents().map(({ name, description }) => [
+				name,
+				`---\nname: ${name}\ndescription: ${JSON.stringify(description)}\ntools: Read\n---\nBody.\n`,
+			]);
+			expect(described).toHaveLength(74);
+			const harness = await setup(
+				Object.fromEntries(described),
+				{},
+				{ extension: createCodemodeExtension({ mode: "only" }) },
+			);
+			await harness.session.bindExtensions({});
+			harness.session.setActiveToolsByName([...harness.session.getActiveToolNames(), "codemode"]);
+
+			const request = await promptRequest(harness);
+
+			const list = agentSections(request)[0]?.split("\n").slice(1, -1) ?? [];
+			expect(list).toHaveLength(75);
+			expect(list.join("\n").length).toBeLessThanOrEqual(11_000);
+			expect(list.filter((line) => line.startsWith("- go-expert: Go specialist"))).toHaveLength(1);
+			const declared = systemMessages(request).flatMap((message) => message.toolsAdded ?? []);
+			expect(declared.map((tool) => tool.name)).toEqual(["codemode"]);
+			expect(declared[0].description).toContain("### `agent`");
 		});
 	});
 

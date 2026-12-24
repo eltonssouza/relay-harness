@@ -24,6 +24,8 @@ Relay reads definitions from these directories, and an earlier one replaces a de
 
 `/agents` and `relay agents list` show the loaded definitions and the ones that were rejected, with the reason. An installed catalog with an invalid `marketplace.json`, or with invalid routing data, is listed there too, and the other catalogs still load.
 
+The model sees the name and description of every agent it can start: your session in its system prompt, a subagent that can delegate in its own. Relay reads them again for each prompt of your session, so an agent you add or remove shows there without a reload; only a session that opened without any agent needs one. When the list would pass 11,000 characters, Relay cuts the long descriptions to a common length, so start a description with what the agent is for.
+
 | Field | Meaning |
 |---|---|
 | `name` | Lowercase letters, digits, and dashes. The `subagent_type` the tool takes. |
@@ -45,7 +47,7 @@ Your session reads the definitions each time it calls `agent`. The subagent it s
 
 `/agent`, which gives the current session a role, uses only the body of a definition: `tools`, `disallowedTools` and `omitClaudeMd` do not apply to it.
 
-In a definition installed from a package, `<PKG>` becomes the package's folder and `<ROOT>` the collection's, as general-agents uses them; other definitions keep them as written. The subagent's system prompt is the definition's text, the tools that are not available, the working directory, the project's context files and the skills.
+In a definition installed from a package, `<PKG>` becomes the package's folder and `<ROOT>` the collection's, as general-agents uses them; other definitions keep them as written. The subagent's system prompt is the definition's text, the tools that are not available, the working directory, the agents it can start, the project's context files and the skills.
 
 ## Project instructions and skills
 

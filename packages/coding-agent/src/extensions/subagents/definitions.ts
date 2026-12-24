@@ -19,6 +19,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CAPABILITY_TIERS, type CapabilityTier } from "../../core/model-tiers.ts";
 import { parseFrontmatter } from "../../utils/frontmatter.ts";
+import { singleLineText } from "../../utils/untrusted-text.ts";
 
 /** Claude Code tools that Relay does not have yet. */
 const UNAVAILABLE_TOOLS: ReadonlySet<string> = new Set(["WebFetch", "WebSearch", "AskUserQuestion"]);
@@ -65,6 +66,9 @@ const MODEL_TIERS: ReadonlyMap<string, CapabilityTier> = new Map([
 const EXACT_FIELDS: readonly string[] = ["tools", "disallowedTools", "omitClaudeMd"];
 
 const AGENT_NAME = /^[a-z0-9][a-z0-9-]*$/;
+
+/** A list of agents with more characters, heading included, gets shorter descriptions. */
+const MAX_LISTING_CHARS = 11_000;
 
 /** Which model a definition asks for. */
 export type ModelChoice = { kind: "inherit" } | { kind: "tier"; tier: CapabilityTier } | { kind: "model"; ref: string };
@@ -259,4 +263,40 @@ export function agentPrompt(definition: AgentDefinition): string {
 	if (definition.packageRoot) prompt = prompt.replaceAll("<PKG>", definition.packageRoot);
 	if (definition.collectionRoot) prompt = prompt.replaceAll("<ROOT>", definition.collectionRoot);
 	return prompt;
+}
+
+/** `text` with at most `max` characters, the ellipsis included. Never ends in half a surrogate pair. */
+function truncate(text: string, max: number): string {
+	if (text.length <= max) return text;
+	const start = text.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, "");
+	return `${start.trimEnd()}…`;
+}
+
+/**
+ * The agents a session can start, for its prompt: one line for each, with its description. When the list is
+ * too long, every description is cut to the largest length that fits, or left out. Names are never cut.
+ */
+export function agentListing(agents: readonly AgentDefinition[]): string {
+	if (agents.length === 0) return "";
+	const entries = agents.map(({ name, description }) => ({
+		name,
+		// Text from a file: it must stay on its line and must not close a section of the prompt.
+		text: singleLineText(description).replace(/\s+/g, " ").trim().replaceAll("</", "<\\/"),
+	}));
+	const render = (max: number): string =>
+		[
+			"Available agents:",
+			...entries.map(({ name, text }) => (max < 2 || !text ? `- ${name}` : `- ${name}: ${truncate(text, max)}`)),
+		].join("\n");
+	const whole = render(Number.POSITIVE_INFINITY);
+	if (whole.length <= MAX_LISTING_CHARS) return whole;
+	// A higher limit never gives a shorter list, so a binary search finds the largest one that fits.
+	let fits = 1;
+	let tooLong = MAX_LISTING_CHARS;
+	while (tooLong - fits > 1) {
+		const middle = Math.floor((fits + tooLong) / 2);
+		if (render(middle).length <= MAX_LISTING_CHARS) fits = middle;
+		else tooLong = middle;
+	}
+	return render(fits);
 }
