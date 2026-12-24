@@ -18,10 +18,11 @@
 
 import type { BeforeToolCallResult } from "../types.ts";
 import {
+	type ClassifyContext,
 	deletionTargets,
 	type RiskyOperation,
 	requiresAuthorization,
-	riskyOperations,
+	riskyEffects,
 	type ToolEffect,
 } from "./effects.ts";
 import { clip, developerProse, phrasePattern, wordsPattern } from "./text.ts";
@@ -543,8 +544,12 @@ export interface DeveloperCorrection {
 export interface AuthorizationRequest {
 	toolName: string;
 	effect: ToolEffect;
-	/** Stable identity of the operation, used for one-shot grants. */
+	/** The operation on one short line. It may leave out part of a long call, so it does not identify one. */
 	fingerprint: string;
+	/** The arguments that `effect.command` does not show. A question must show them too: they change what runs. */
+	otherArguments?: Record<string, unknown>;
+	/** When `effect.command` is risky for more than one reason, all of them; `effect.reason` is only the first. */
+	reasons?: readonly string[];
 }
 
 /**
@@ -789,8 +794,69 @@ function approvesPending(text: string): boolean {
 	return AFFIRMATIVE.test(prose) || BARE_APPROVAL.test(prose);
 }
 
-function fingerprint(toolName: string, effect: ToolEffect): string {
-	return `${toolName}:${(effect.command ?? effect.paths.join(",")).replace(/\s+/g, " ").trim()}`;
+/** Refused questions since the developer's last message after which no more are asked: a script can retry forever. */
+const MAX_REFUSALS = 3;
+
+/** How a question to the developer ended. `repeated` and `limit` were not asked. */
+type QuestionOutcome = "approved" | "declined" | "repeated" | "limit" | "stopped" | "unanswered";
+
+/** Whether `value` is a number that JSON writes as `null`: `1e999` in the arguments reads as Infinity. */
+const isNotFinite = (value: unknown) => typeof value === "number" && !Number.isFinite(value);
+
+/** What identifies a call for an approval: its tool and every argument, whatever the order of the keys. */
+function callKey(toolName: string, effect: ToolEffect, args: unknown): string {
+	return JSON.stringify([toolName, args ?? { command: effect.command, paths: effect.paths }], (_key, value) => {
+		// The keys of every other object are sorted, so none reads like this one.
+		if (isNotFinite(value)) return { number: String(value), a: 0 };
+		return value !== null && typeof value === "object" && !Array.isArray(value)
+			? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)))
+			: value;
+	});
+}
+
+/** The arguments other than those whose text is in `shown`, or undefined when there are none. */
+function argumentsBesides(args: unknown, shown: readonly string[]): Record<string, unknown> | undefined {
+	const entries = Object.entries(args ?? {});
+	for (const text of shown) {
+		const index = entries.findIndex(([, value]) => value === text);
+		if (index !== -1) entries.splice(index, 1);
+	}
+	return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
+/** The command or the files of a call and the start of its other arguments, on one short line. */
+function describeOperation(effect: ToolEffect, args: unknown): string {
+	const shown = effect.command ? [effect.command] : effect.paths;
+	const others = argumentsBesides(args, shown);
+	const json = JSON.stringify(others, (_key, value) => (isNotFinite(value) ? `<${value}>` : value));
+	return clip([shown.join(","), ...(others ? [json] : [])].join(" "), 160);
+}
+
+/** Why a risky call is blocked, for the agent. `call` is its short text. */
+function blockReason(outcome: Exclude<QuestionOutcome, "approved">, effect: ToolEffect, call: string): string {
+	const what = `${effect.kind} operation (${effect.reason ?? "unspecified effect"})`;
+	switch (outcome) {
+		case "declined":
+			return `Blocked: the developer declined this ${what}. Do not retry it; continue without it or ask how to proceed.`;
+		case "repeated":
+			return (
+				`Blocked: the developer already declined this ${what}, and is not asked again before their next message. ` +
+				"Do not retry it; continue without it or ask in the chat how to proceed."
+			);
+		case "limit":
+			return (
+				`Blocked: the developer declined ${MAX_REFUSALS} operations since their last message, so no more questions are asked ` +
+				`and every operation that needs approval is blocked, such as this ${what}. ` +
+				"Stop and ask in the chat how to proceed."
+			);
+		case "stopped":
+			return `Blocked: the call was stopped before the developer answered whether to allow this ${what}.`;
+		case "unanswered":
+			return (
+				`Blocked by the harness alignment policy: \`${call}\` is a ${what} and the developer has not authorized it. ` +
+				"Explain what it would do and ask the developer to confirm. If they confirm, retry the same call unchanged."
+			);
+	}
 }
 
 export interface AlignmentPolicyOptions extends ConstraintLedgerOptions {
@@ -800,6 +866,11 @@ export interface AlignmentPolicyOptions extends ConstraintLedgerOptions {
 	scopeGuard?: boolean;
 	/** Gate destructive and external effects. Default: true. */
 	authorizationGate?: boolean;
+	/**
+	 * The workspace the effects were classified with, so an operation that is risky only because of it,
+	 * such as a move out of the project, is judged with the others of the command. `HarnessCore` sets it.
+	 */
+	workspace?: ClassifyContext;
 }
 
 export type AlignmentDecision =
@@ -812,13 +883,18 @@ export class AlignmentPolicy {
 	private readonly authorize?: Authorizer;
 	private readonly scopeGuard: boolean;
 	private readonly authorizationGate: boolean;
+	private readonly workspace?: ClassifyContext;
+	/** Settles when no question asked so far is open. */
+	private questions: Promise<unknown> = Promise.resolve();
 	private latestRequest = "";
 	private questionOnly = false;
 	private scopeWarned = false;
-	/** Operations blocked while waiting for the developer's answer. */
-	private pending = new Set<string>();
-	/** One-shot grants from an affirmative answer. */
+	/** Operations blocked while waiting for the developer's answer: their text by {@link callKey}. */
+	private pending = new Map<string, string>();
+	/** One-shot grants from an affirmative answer, by {@link callKey}. */
 	private grants = new Set<string>();
+	/** Operations refused on screen since the developer's last message, by {@link callKey}. */
+	private refused = new Set<string>();
 	private correctionList: DeveloperCorrection[] = [];
 	/** Whether the latest developer message corrected the agent. */
 	private correcting = false;
@@ -830,6 +906,7 @@ export class AlignmentPolicy {
 		this.authorize = options.authorize;
 		this.scopeGuard = options.scopeGuard ?? true;
 		this.authorizationGate = options.authorizationGate ?? true;
+		this.workspace = options.workspace;
 	}
 
 	/**
@@ -849,27 +926,29 @@ export class AlignmentPolicy {
 			this.onCorrection?.(this.correctionList);
 		}
 		if (this.pending.size > 0 && approvesPending(text)) {
-			for (const operation of this.pending) this.grants.add(operation);
+			for (const key of this.pending.keys()) this.grants.add(key);
 		}
 		this.pending.clear();
+		this.refused.clear();
 	}
 
 	/**
-	 * Drop state that belongs to the conversation as it was: pending approvals, one-shot grants and
-	 * the latest request. The next developer message sets them again.
+	 * Drop state that belongs to the conversation as it was: pending approvals, one-shot grants,
+	 * refusals and the latest request. The next developer message sets them again.
 	 */
 	resetConversationState(): void {
 		this.pending.clear();
 		this.grants.clear();
+		this.refused.clear();
 		this.latestRequest = "";
 		this.questionOnly = false;
 		this.scopeWarned = false;
 		this.correcting = false;
 	}
 
-	/** Operations currently waiting for the developer's approval. */
+	/** Operations currently waiting for the developer's approval, each on one short line. */
 	pendingAuthorizations(): string[] {
-		return [...this.pending];
+		return [...this.pending.values()];
 	}
 
 	/** Corrections the developer made in this conversation, oldest first. */
@@ -888,10 +967,13 @@ export class AlignmentPolicy {
 		return "The developer's latest message corrects your previous approach. Adopt the correction as stated, prefer the simplest design that satisfies it, and do not reintroduce what they rejected.";
 	}
 
-	/** Decide whether a tool call may run. */
-	async check(toolName: string, effect: ToolEffect, signal?: AbortSignal): Promise<AlignmentDecision> {
+	/**
+	 * Decide whether a tool call may run. `args` are its validated arguments: an approval holds for exactly
+	 * these. Without them it holds for the command or the paths of `effect`.
+	 */
+	async check(toolName: string, effect: ToolEffect, signal?: AbortSignal, args?: unknown): Promise<AlignmentDecision> {
 		if (this.authorizationGate && requiresAuthorization(effect.kind)) {
-			return this.checkAuthorization(toolName, effect, signal);
+			return this.checkAuthorization(toolName, effect, signal, args);
 		}
 		// A shell command that edits files (`sed -i`, `>`, `git apply`) is an edit like the `edit` tool.
 		const edits = effect.kind === "write" || effect.writes !== undefined;
@@ -924,13 +1006,50 @@ export class AlignmentPolicy {
 		].join("\n");
 	}
 
+	/**
+	 * Ask the developer, once the questions asked before are answered: calls that run in parallel would
+	 * otherwise open their questions at the same time. A call whose signal aborts stops waiting and makes
+	 * way for the next question, whether its own question is open or not. Refusals are read when the turn
+	 * of the question comes, so they also stop the questions that calls made at once still wait for.
+	 */
+	private async ask(key: string, request: AuthorizationRequest, signal?: AbortSignal): Promise<QuestionOutcome> {
+		const { authorize } = this;
+		if (!authorize) return "unanswered";
+		const stopped = Promise.withResolvers<QuestionOutcome>();
+		const stop = () => stopped.resolve("stopped");
+		if (signal?.aborted) stop();
+		signal?.addEventListener("abort", stop, { once: true });
+		const previous = this.questions;
+		const asked = previous.then(async (): Promise<QuestionOutcome> => {
+			if (signal?.aborted) return "stopped";
+			if (this.refused.has(key)) return "repeated";
+			if (this.refused.size >= MAX_REFUSALS) return "limit";
+			const approved = await authorize(request, signal);
+			// An abort closes the dialog, which then answers no: the developer refused nothing.
+			if (signal?.aborted) return "stopped";
+			if (approved === undefined) return "unanswered";
+			if (approved) return "approved";
+			this.refused.add(key);
+			return "declined";
+		});
+		const answer = Promise.race([asked, stopped.promise]);
+		// A question that failed is over too. Its own caller gets the error.
+		this.questions = previous.then(() => answer).catch(() => undefined);
+		try {
+			return await answer;
+		} finally {
+			signal?.removeEventListener("abort", stop);
+		}
+	}
+
 	private async checkAuthorization(
 		toolName: string,
 		effect: ToolEffect,
-		signal?: AbortSignal,
+		signal: AbortSignal | undefined,
+		args: unknown,
 	): Promise<AlignmentDecision> {
-		const operation = fingerprint(toolName, effect);
-		if (this.grants.delete(operation)) return { action: "allow", via: "grant" };
+		const key = callKey(toolName, effect, args);
+		if (this.grants.delete(key)) return { action: "allow", via: "grant" };
 
 		const command = effect.command ?? "";
 		// Only affirmative clauses authorize: "não faça push ainda" names the operation to forbid it.
@@ -943,8 +1062,11 @@ export class AlignmentPolicy {
 			.replace(/(^|\s)(?:\.\/)+/g, "$1");
 		// Every risky operation in the command must be named: "push the branch" authorizes the push
 		// in `git push && git reset --hard`, not the reset.
-		const operations = command ? riskyOperations(command) : [];
-		const named = operations.length > 0 && operations.every((risky) => MENTIONS[risky]?.(request, command) === true);
+		const risks = command ? riskyEffects(command, this.workspace) : [];
+		// Several rules can find one operation, and reading a long command again for each takes time.
+		const operations = [...new Set(risks.map((risk) => risk.operation))];
+		const named =
+			operations.length > 0 && operations.every((operation) => MENTIONS[operation]?.(request, command) === true);
 		if (named) return { action: "allow", via: "request" };
 
 		// A write to a sensitive or outside path is allowed when the request names that file.
@@ -952,24 +1074,24 @@ export class AlignmentPolicy {
 			command === "" && effect.paths.length > 0 && effect.paths.every((path) => namesFile(request, path));
 		if (namesTarget) return { action: "allow", via: "request" };
 
-		const approved = await this.authorize?.({ toolName, effect, fingerprint: operation }, signal);
-		if (approved === true) return { action: "allow", via: "authorizer" };
-		if (approved === false) {
-			return {
-				action: "block",
-				kind: "authorization",
-				reason: `Blocked: the developer declined this ${effect.kind} operation (${effect.reason ?? "unspecified effect"}). Do not retry it; continue without it or ask how to proceed.`,
-			};
-		}
-
-		this.pending.add(operation);
-		return {
-			action: "block",
-			kind: "authorization",
-			reason:
-				`Blocked by the harness alignment policy: \`${clip(command || toolName, 160)}\` is a ${effect.kind} operation ` +
-				`(${effect.reason ?? "unspecified effect"}) and the developer has not authorized it. ` +
-				"Explain what it would do and ask the developer to confirm. If they confirm, retry the same call unchanged.",
-		};
+		const operation = describeOperation(effect, args);
+		const fingerprint = `${toolName}:${operation}`;
+		const otherArguments = argumentsBesides(args, command ? [command] : []);
+		const reasons = [...new Set(risks.map((risk) => risk.reason))];
+		const outcome = await this.ask(
+			key,
+			{
+				toolName,
+				effect,
+				fingerprint,
+				...(otherArguments ? { otherArguments } : {}),
+				...(reasons.length > 1 ? { reasons } : {}),
+			},
+			signal,
+		);
+		if (outcome === "approved") return { action: "allow", via: "authorizer" };
+		if (outcome === "unanswered") this.pending.set(key, fingerprint);
+		const call = command ? operation : `${toolName} ${operation}`.trim();
+		return { action: "block", kind: "authorization", reason: blockReason(outcome, effect, call) };
 	}
 }

@@ -54,6 +54,21 @@ export function multiLineText(text: string): string {
 	return sanitizeBinaryOutput(stripAnsi(text)).replace(/[\r\x7f-\x9f]/g, "");
 }
 
+/**
+ * Characters that leave no mark on the screen, that look like a space, or that a terminal or the order of
+ * the text acts on: control and format characters, fillers and spaces other than U+0020.
+ */
+const UNSEEN_CHARACTERS = /[^\P{C}\t\n]|[\p{Default_Ignorable_Code_Point}\p{Zl}\p{Zp}\u2800]|(?! )\p{Zs}/gu;
+
+/**
+ * `text` for a question whose answer lets it run. A character that does not show stands there as its code
+ * point, `<U+001B>`: {@link multiLineText} alone drops whole escape sequences, and a shell runs what they hold.
+ */
+export function revealedText(text: string): string {
+	const codePoint = (character: string) => character.codePointAt(0)?.toString(16).toUpperCase().padStart(4, "0");
+	return multiLineText(text.replace(UNSEEN_CHARACTERS, (character) => `<U+${codePoint(character)}>`));
+}
+
 /** `text` for the terminal, on one line and without escape sequences or other control characters. */
 export function singleLineText(text: string): string {
 	// The helpers keep tabs, line breaks and the C1 controls, which some terminals act on.

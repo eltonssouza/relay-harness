@@ -24,6 +24,7 @@ import {
 	type AgentMessage,
 	type AgentState,
 	type AgentTool,
+	type AgentToolCall,
 	type AgentToolCallOutcome,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
@@ -722,7 +723,9 @@ export class AgentSession {
 
 	/**
 	 * Run a call that the tool call `parentToolCallId` made through `ctx.executeTool()`. It goes
-	 * through the agent's tool pipeline with the session's hooks, against the callable tools.
+	 * through the agent's tool pipeline with the session's hooks, against the callable tools. The harness
+	 * checks and records it here: the agent's hook and events, which it uses for direct calls, know
+	 * nothing of this call.
 	 */
 	private async _executeNestedToolCall(
 		parentToolCallId: string,
@@ -733,24 +736,39 @@ export class AgentSession {
 		this._nestedToolCalls ??= new NestedToolCallRunner({
 			getTools: () => this._getCallableTools(),
 			isSequential: () => this.agent.toolExecution === "sequential",
-			runToolCall: (toolCall, parentId, signal, onUpdate) => {
+			runToolCall: async (toolCall, parentId, signal, onUpdate) => {
 				const assistantMessage = this._findLastAssistantMessage();
 				if (!assistantMessage) {
-					return Promise.resolve({
+					return {
 						toolCall,
 						result: { content: [{ type: "text", text: "No assistant message issued this call" }], details: {} },
 						isError: true,
-					});
+					};
 				}
-				return runToolCall(toolCall, {
-					tools: this._getCallableTools(),
-					assistantMessage,
-					context: { messages: this.agent.state.messages, tools: this.agent.state.tools },
-					beforeToolCall: (context) => this._beforeToolCall(context, parentId),
-					afterToolCall: (context) => this._afterToolCall(context, parentId),
-					signal,
-					onUpdate,
-				});
+				const { core } = this._harnessCore;
+				try {
+					await core.toolCallStarted(toolCall);
+					const outcome = await runToolCall(toolCall, {
+						tools: this._getCallableTools(),
+						assistantMessage,
+						context: { messages: this.agent.state.messages, tools: this.agent.state.tools },
+						// The harness decides first, as for direct calls: extensions see only what it lets through.
+						beforeToolCall: async (context, checkSignal) => {
+							const checked = { ...context.toolCall, arguments: context.args as AgentToolCall["arguments"] };
+							const decision = await core.beforeToolCall(checked, checkSignal);
+							return decision?.block ? decision : this._beforeToolCall(context, parentId);
+						},
+						afterToolCall: (context) => this._afterToolCall(context, parentId),
+						signal,
+						onUpdate,
+					});
+					await core.toolCallEnded(toolCall.id, outcome.result, outcome.isError);
+					return outcome;
+				} catch (error) {
+					// Not a failure of the tool, which comes back as an outcome: the workspace cannot be measured, say.
+					await core.toolCallEnded(toolCall.id, undefined, true);
+					throw error;
+				}
 			},
 			emit: async (event) => {
 				await this._extensionRunner.emit(event);

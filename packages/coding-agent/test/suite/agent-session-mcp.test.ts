@@ -136,6 +136,8 @@ describe("AgentSession MCP integration", () => {
 			withoutToolSearch?: boolean;
 			description?: string;
 			instructions?: string;
+			/** Answers the harness's questions on screen. Without it, nobody can be asked. */
+			confirm?: (title: string, message: string) => Promise<boolean>;
 		} = {},
 	) {
 		const {
@@ -146,6 +148,7 @@ describe("AgentSession MCP integration", () => {
 			withoutToolSearch,
 			description,
 			instructions,
+			confirm,
 			...configOptions
 		} = options;
 		const calls: string[] = [];
@@ -182,7 +185,11 @@ describe("AgentSession MCP integration", () => {
 		});
 		harnesses.push(harness);
 		await harness.session.bindExtensions({
-			uiContext: createTestUiContext({ notify: (message) => notifications.push(message) }),
+			uiContext: createTestUiContext({
+				notify: (message) => notifications.push(message),
+				...(confirm ? { confirm } : {}),
+			}),
+			...(confirm ? { mode: "rpc" } : {}),
 		});
 		// The first prompt waits only for servers with direct tools; wait for the others here.
 		// Background runtime loading can exceed the default wait under full-suite contention.
@@ -215,7 +222,13 @@ describe("AgentSession MCP integration", () => {
 	}
 
 	it("exposes codemode-only MCP tools through codemode and hides them from the model", async () => {
-		const { harness, calls } = await setup("codemode");
+		const asked: string[] = [];
+		const { harness, calls } = await setup("codemode", undefined, {
+			confirm: async (_title, message) => {
+				asked.push(message);
+				return true;
+			},
+		});
 		const searchName = createMcpToolName("docs", "search");
 		// MCP tools resolve to their CallToolResult, errors included.
 		harness.setResponses([
@@ -276,6 +289,9 @@ describe("AgentSession MCP integration", () => {
 		});
 		expect(result.content).toHaveLength(4);
 		expect(calls).toEqual(['search:{"query":"mcp"}', 'search:{"query":"relay"}', "fail:{}", "shot:{}"]);
+		// A tool that declares itself destructive needs approval from a script too.
+		expect(asked).toHaveLength(1);
+		expect(asked[0]).toContain("the tool mcp__docs__fail declares that it is destructive");
 	});
 
 	it("keeps codemode-only MCP tools callable across tree navigation", async () => {

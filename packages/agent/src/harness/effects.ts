@@ -733,21 +733,23 @@ function lastCheck(command: string, verifyCommands: readonly string[]): LocatedC
 	return undefined;
 }
 
-/** Inline interpreter code (`python -c`, `node -e`) that needs authorization, if any. */
-function inlineCodeEffect(
+/** Everything inline interpreter code (`python -c`, `node -e`) does that needs authorization, in order. */
+function inlineCodeEffects(
 	commands: readonly ShellCommand[],
-): { kind: "destructive" | "external"; reason: string } | undefined {
+): Array<{ kind: "destructive" | "external"; reason: string }> {
+	const effects: Array<{ kind: "destructive" | "external"; reason: string }> = [];
 	for (const { argv } of commands) {
 		const words = stripWrappers(argv);
 		if (words.length === 0 || !INLINE_INTERPRETERS.has(programName(words[0]))) continue;
 		for (let index = 1; index < words.length - 1; index++) {
 			if (!INLINE_FLAGS.has(words[index])) continue;
 			const code = words[index + 1];
-			const rule = INLINE_CODE_RULES.find((candidate) => candidate.pattern.test(code));
-			if (rule) return { kind: rule.kind, reason: rule.reason };
+			for (const { pattern, kind, reason } of INLINE_CODE_RULES) {
+				if (pattern.test(code)) effects.push({ kind, reason });
+			}
 		}
 	}
-	return undefined;
+	return effects;
 }
 
 /** An `scp` or `rsync` argument that names another host: `host:path`, `user@host:path`, `scp://host/path`. */
@@ -757,40 +759,50 @@ function isRemoteSpec(arg: string): boolean {
 	return /^(?:[\w.+-]+@)?(?:[\w.-]+|\[[0-9a-fA-F:.]+\]):/.test(arg);
 }
 
-/** `scp` and `rsync` that send files to another host, or `rsync` that deletes at its destination. */
-function remoteCopyEffect(
+/** Every `rsync` that deletes at its destination, and `scp` or `rsync` that sends files to another host, in order. */
+function remoteCopyEffects(
 	commands: readonly ShellCommand[],
-): { kind: "destructive" | "external"; reason: string } | undefined {
+): Array<{ kind: "destructive" | "external"; reason: string }> {
+	const effects: Array<{ kind: "destructive" | "external"; reason: string }> = [];
 	for (const { argv } of commands) {
 		const words = stripWrappers(argv);
 		const name = words.length > 0 ? programName(words[0]) : "";
 		if (name !== "scp" && name !== "rsync") continue;
 		const args = words.slice(1);
 		if (name === "rsync" && args.some((arg) => /^--(?:del|delete(?:-[a-z]+)?|remove-source-files)$/.test(arg))) {
-			return { kind: "destructive", reason: "rsync --delete removes files at the destination" };
+			effects.push({ kind: "destructive", reason: "rsync --delete removes files at the destination" });
 		}
 		const destination = args.filter((arg) => !arg.startsWith("-")).at(-1);
 		if (destination !== undefined && isRemoteSpec(destination)) {
-			return { kind: "external", reason: `${name} sends files to another host` };
+			effects.push({ kind: "external", reason: `${name} sends files to another host` });
 		}
 	}
-	return undefined;
+	return effects;
 }
 
 /**
  * Every risky operation a command line performs, not only the first one that classifies it:
- * `git push && git reset --hard HEAD~5` both pushes and discards work.
+ * `git push && git reset --hard HEAD~5` both pushes and discards work. An operation comes once for
+ * each reason found, and the same reason can come again for another part of the command.
  */
-export function riskyOperations(command: string, context: ClassifyContext = {}): RiskyOperation[] {
-	const operations = new Set<RiskyOperation>();
-	for (const rule of COMMAND_RULES) {
-		if (matchesRule(rule, command)) operations.add(rule.operation);
-	}
+export function riskyEffects(
+	command: string,
+	context: ClassifyContext = {},
+): Array<{ operation: RiskyOperation; reason: string }> {
+	const effects: Array<{ operation: RiskyOperation; reason: string }> = COMMAND_RULES.filter((rule) =>
+		matchesRule(rule, command),
+	);
 	const commands = parseShell(command);
-	if (inlineCodeEffect(commands)) operations.add("inline-code");
-	if (remoteCopyEffect(commands)) operations.add("remote-copy");
-	if (moveOutEffect(commands, context)) operations.add("move-out");
-	return [...operations];
+	for (const { reason } of inlineCodeEffects(commands)) effects.push({ operation: "inline-code", reason });
+	for (const { reason } of remoteCopyEffects(commands)) effects.push({ operation: "remote-copy", reason });
+	const moveOut = moveOutEffect(commands, context);
+	if (moveOut) effects.push({ operation: "move-out", reason: moveOut.reason });
+	return effects;
+}
+
+/** The operations of {@link riskyEffects}, each once. */
+export function riskyOperations(command: string, context: ClassifyContext = {}): RiskyOperation[] {
+	return [...new Set(riskyEffects(command, context).map((effect) => effect.operation))];
 }
 
 /** Programs that move files: `mv`, and `move`/`Move-Item` on Windows. */
@@ -1003,7 +1015,7 @@ export function classifyCommand(
 		if (matchesRule(rule, command)) return { kind: rule.kind, command, reason: rule.reason };
 	}
 	const commands = parseShell(command);
-	const risky = inlineCodeEffect(commands) ?? remoteCopyEffect(commands) ?? moveOutEffect(commands, context);
+	const risky = inlineCodeEffects(commands)[0] ?? remoteCopyEffects(commands)[0] ?? moveOutEffect(commands, context);
 	if (risky) return { kind: risky.kind, command, reason: risky.reason };
 	const writes = shellWrites(commands, context);
 	const written = writes ? { writes: writes.paths } : {};

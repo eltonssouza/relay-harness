@@ -14,7 +14,7 @@ import {
 } from "@relay-harness/ai";
 import type { ToolResultMessage, Usage } from "@relay-harness/ai/compat";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "../../src/core/extensions/types.ts";
 import type { CustomEntry } from "../../src/core/session-manager.ts";
 import { createToolDefinitionFromAgentTool } from "../../src/core/tools/tool-definition-wrapper.ts";
@@ -26,7 +26,14 @@ import {
 	type CodemodeToolDetails,
 	createCodemodeTool,
 } from "../../src/extensions/codemode/tool.ts";
-import { createHarness, getToolResult, type Harness, type HarnessOptions } from "./harness.ts";
+import {
+	createHarness,
+	createTestUiContext,
+	getToolResult,
+	getUserTexts,
+	type Harness,
+	type HarnessOptions,
+} from "./harness.ts";
 
 const TINY_PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
@@ -872,5 +879,395 @@ describe("codemode models", () => {
 			["models.classify", "error", "classifier exploded"],
 		]);
 		expect(result.usage).toBeUndefined();
+	});
+});
+
+describe("harness checks on the calls a script makes", () => {
+	const harnesses: Harness[] = [];
+
+	afterEach(() => {
+		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+	});
+
+	const recordingSchema = Type.Object({ command: Type.Optional(Type.String()), path: Type.Optional(Type.String()) });
+
+	/** A session whose `bash`, `edit` and `read` record their calls; a command with "failing" fails. */
+	async function setup(options: HarnessOptions = {}) {
+		const calls: string[] = [];
+		const recording = (name: string): AgentTool<typeof recordingSchema> => ({
+			name,
+			label: name,
+			description: name,
+			parameters: recordingSchema,
+			execute: async (_id, params) => {
+				const target = params.command ?? params.path ?? "";
+				calls.push(`${name}:${target}`);
+				if (target.includes("failing")) throw new Error("exit code 1");
+				return { content: [{ type: "text", text: `${name} ok` }], details: {} };
+			},
+		});
+		const harness = await createHarness({
+			tools: [recording("bash"), recording("edit"), recording("read")] as unknown as AgentTool[],
+			initialActiveToolNames: ["codemode", "bash", "edit", "read"],
+			...options,
+			extensionFactories: [createCodemodeExtension(), ...(options.extensionFactories ?? [])],
+		});
+		harnesses.push(harness);
+		return { harness, calls };
+	}
+
+	const script = (code: string) =>
+		fauxAssistantMessage([fauxToolCall("codemode", { code })], { stopReason: "toolUse" });
+	/** The script's worker can take longer to start than the default wait when the machine is busy. */
+	const eventually = (assertion: () => void) => vi.waitFor(assertion, { timeout: 10_000 });
+	const PUSH = `await tools.bash({ command: "git push" });`;
+	const report = (harness: Harness) => harness.session.harnessCore.core.engine.latestReport();
+
+	/** Dialogs that stay open until the test answers them or their signal aborts, as the real ones do. */
+	function dialogs(harness: Harness) {
+		const open: Array<{ message: string; answer: (value: boolean) => void }> = [];
+		const asked: string[] = [];
+		const bound = harness.session.bindExtensions({
+			mode: "tui",
+			uiContext: createTestUiContext({
+				confirm: (_title, message, options) =>
+					new Promise((resolve) => {
+						const command = message.split("\n").at(-1) ?? "";
+						const dialog = {
+							message: command,
+							answer: (value: boolean) => {
+								open.splice(open.indexOf(dialog), 1);
+								resolve(value);
+							},
+						};
+						asked.push(command);
+						open.push(dialog);
+						options?.signal?.addEventListener("abort", () => dialog.answer(false), { once: true });
+					}),
+			}),
+		});
+		return { open, asked, bound };
+	}
+
+	it("blocks a push nobody asked for, with the harness's reason, until the developer approves it", async () => {
+		const seen: string[] = [];
+		const { harness, calls } = await setup({
+			extensionFactories: [
+				(relay) => {
+					relay.on("tool_call", (event) => {
+						seen.push(event.toolName);
+						return undefined;
+					});
+				},
+			],
+		});
+		harness.setResponses([script(PUSH), fauxAssistantMessage("May I push?")]);
+
+		await harness.session.prompt("Update the changelog entry.");
+
+		expect(calls).toEqual([]);
+		expect(codemodeResult(harness).isError).toBe(true);
+		expect(resultText(codemodeResult(harness))).toContain("the developer has not authorized it");
+		// The harness decides first: a call it blocks never reaches the extensions.
+		expect(seen).toEqual(["codemode"]);
+		expect(harness.session.harnessCore.getBlockedCalls().map((call) => call.toolName)).toEqual(["bash"]);
+		expect(harness.session.harnessCore.snapshot().pendingAuthorizations).toEqual(["bash:git push"]);
+
+		harness.setResponses([script(PUSH), fauxAssistantMessage("Pushed.")]);
+		await harness.session.prompt("sim");
+		expect(calls).toEqual(["bash:git push"]);
+	});
+
+	it("runs a push the developer asked for, and extensions see which call made it", async () => {
+		const seen: Array<{ name: string; parent: string | undefined }> = [];
+		const { harness, calls } = await setup({
+			extensionFactories: [
+				(relay) => {
+					relay.on("tool_call", (event) => {
+						seen.push({ name: event.toolName, parent: event.parentToolCallId });
+						const { command } = event.input as { command?: string };
+						return command === "git push --tags" ? { block: true, reason: "no tags" } : undefined;
+					});
+				},
+			],
+		});
+		harness.setResponses([
+			script(`${PUSH} await tools.bash({ command: "git push --tags" });`),
+			fauxAssistantMessage("Pushed."),
+		]);
+
+		await harness.session.prompt("Push the branch.");
+
+		expect(calls).toEqual(["bash:git push"]);
+		const { toolCallId } = codemodeResult(harness);
+		expect(seen).toEqual([
+			{ name: "codemode", parent: undefined },
+			{ name: "bash", parent: toolCallId },
+			{ name: "bash", parent: toolCallId },
+		]);
+		expect(resultText(codemodeResult(harness))).toContain("no tags");
+	});
+
+	it("runs what the developer approves on screen and not what they refuse", async () => {
+		const { harness, calls } = await setup();
+		await harness.session.bindExtensions({
+			mode: "tui",
+			uiContext: createTestUiContext({ confirm: async (_title, message) => message.includes("origin main") }),
+		});
+		harness.setResponses([
+			script(`
+				await tools.bash({ command: "git push origin main" });
+				await tools.bash({ command: "git push origin other" });
+			`),
+			fauxAssistantMessage("The second push was refused."),
+		]);
+
+		await harness.session.prompt("Update the changelog entry.");
+
+		expect(calls).toEqual(["bash:git push origin main"]);
+		expect(resultText(codemodeResult(harness))).toContain("the developer declined");
+	});
+
+	it("does not let a script that ignores the refusals ask again and again", async () => {
+		const { harness, calls } = await setup();
+		const asked: string[] = [];
+		await harness.session.bindExtensions({
+			mode: "tui",
+			uiContext: createTestUiContext({
+				confirm: async (_title, message) => {
+					asked.push(message.split("\n").at(-1) ?? "");
+					return false;
+				},
+			}),
+		});
+		harness.setResponses([
+			script(`
+				let last;
+				for (const name of ["a", "a", "a", "b", "c", "d", "e", "a"]) {
+					try { await tools.bash({ command: "git push origin " + name }); } catch (error) { last = error.message; }
+				}
+				return last;
+			`),
+			fauxAssistantMessage("May I push?"),
+		]);
+
+		await harness.session.prompt("Update the changelog entry.");
+
+		expect(asked).toEqual(["git push origin a", "git push origin b", "git push origin c"]);
+		expect(resultText(codemodeResult(harness))).toContain("Do not retry it; continue without it or ask in the chat");
+		expect(harness.session.harnessCore.getBlockedCalls().at(-2)?.reason).toContain("Stop and ask in the chat");
+		expect(calls).toEqual([]);
+	});
+
+	it("applies a developer constraint and the question-only rule as to direct calls", async () => {
+		const { harness, calls } = await setup();
+		harness.setResponses([script(PUSH), fauxAssistantMessage("I did not push.")]);
+		await harness.session.prompt("Update the changelog entry. Do not push to the remote.");
+		expect(resultText(codemodeResult(harness))).toContain("the developer has not authorized it");
+
+		harness.setResponses([
+			script(`await tools.edit({ path: "src/a.ts" });`),
+			fauxAssistantMessage("It lacks an import."),
+		]);
+		await harness.session.prompt("Why does the build fail?");
+		expect(resultText(codemodeResult(harness))).toContain("the developer asked a question");
+		expect(calls).toEqual([]);
+	});
+
+	it("gates a completion claim after a script's edit, and accepts the script's check that follows it", async () => {
+		const { harness, calls } = await setup();
+		harness.setResponses([
+			script(`await tools.edit({ path: "src/a.ts" });`),
+			fauxAssistantMessage("Done, the bug is fixed."),
+			script(`await tools.bash({ command: "npm test" });`),
+			fauxAssistantMessage("Fixed; the tests pass."),
+		]);
+
+		await harness.session.prompt("Fix the bug in src/a.ts");
+
+		expect(calls).toEqual(["edit:src/a.ts", "bash:npm test"]);
+		expect(getUserTexts(harness)[1]).toContain("[harness:evidence] Completion check");
+		expect(report(harness)).toMatchObject({ status: "verified", mutations: 1, changedPaths: ["src/a.ts"] });
+	});
+
+	it("records each outcome once, also of calls that failed, were blocked or were invalid", async () => {
+		const { harness } = await setup();
+		harness.setResponses([
+			script(`
+				await tools.edit({ path: "src/a.ts" });
+				await Promise.allSettled([
+					tools.bash({ command: "npm test failing" }),
+					tools.bash({ command: { not: "a string" } }),
+					tools.bash({ command: "git push" }),
+				]);
+			`),
+			fauxAssistantMessage("Tests still fail."),
+		]);
+
+		await harness.session.prompt("Fix the bug in src/a.ts");
+
+		expect(report(harness)).toMatchObject({ status: "acknowledged", mutations: 1 });
+		expect(report(harness)?.verifications.map((check) => check.passed)).toEqual([false]);
+	});
+
+	it("lets a check cover an edit it waited for, not one that ran at the same time", async () => {
+		const slowEdit: AgentTool<typeof recordingSchema> = {
+			name: "write",
+			label: "write",
+			description: "write",
+			parameters: recordingSchema,
+			execute: async () => {
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				return { content: [{ type: "text", text: "ok" }], details: {} };
+			},
+		};
+		const { harness } = await setup({
+			extensionFactories: [(relay) => relay.registerTool(createToolDefinitionFromAgentTool(slowEdit as AgentTool))],
+		});
+		const both = script(`
+			await Promise.all([
+				tools.write({ path: "src/a.ts" }),
+				tools.bash({ command: "npm test" }),
+			]);
+		`);
+		const pending = () => harness.session.harnessCore.core.engine.pendingChanges();
+		harness.setResponses([both, fauxAssistantMessage("I have not verified it.")]);
+		await harness.session.prompt("Fix the bug in src/a.ts");
+		expect(pending()).toEqual(["src/a.ts"]);
+
+		// One call after the other: the check starts when the edit has ended.
+		harness.session.agent.toolExecution = "sequential";
+		harness.setResponses([both, fauxAssistantMessage("Verified.")]);
+		await harness.session.prompt("Fix the bug in src/a.ts");
+		expect(pending()).toBeUndefined();
+	});
+
+	it("asks about risky calls made at once one at a time, while reads go on", async () => {
+		const { harness, calls } = await setup();
+		const { open, asked, bound } = dialogs(harness);
+		await bound;
+		harness.setResponses([
+			script(`
+				const results = await Promise.allSettled([
+					tools.bash({ command: "git push origin a" }),
+					tools.bash({ command: "git push origin b" }),
+					tools.read({ path: "one" }),
+					tools.read({ path: "two" }),
+				]);
+				return results.map((result) => result.status);
+			`),
+			fauxAssistantMessage("One push was refused."),
+		]);
+
+		const run = harness.session.prompt("Update the changelog entry.");
+		await eventually(() => expect(calls).toEqual(["read:one", "read:two"]));
+		await eventually(() => expect(open).toHaveLength(1));
+		expect(asked).toEqual(["git push origin a"]);
+		open[0].answer(false);
+		await eventually(() => expect(asked).toEqual(["git push origin a", "git push origin b"]));
+		expect(open).toHaveLength(1);
+		open[0].answer(true);
+		await run;
+
+		expect(resultText(codemodeResult(harness))).toBe('["rejected","fulfilled","fulfilled","fulfilled"]');
+		expect(calls).toEqual(["read:one", "read:two", "bash:git push origin b"]);
+	});
+
+	it("closes the question when the run is stopped or the script ends without waiting for the answer", async () => {
+		const { harness, calls } = await setup({
+			extensionFactories: [
+				(relay) =>
+					relay.registerTool({
+						name: "until_asked",
+						label: "Until asked",
+						description: "Wait for a question on screen",
+						parameters: Type.Object({}),
+						execute: async () => {
+							await eventually(() => expect(open).toHaveLength(1));
+							return { content: [{ type: "text", text: "asked" }], details: {} };
+						},
+					}),
+			],
+		});
+		const { open, asked, bound } = dialogs(harness);
+		await bound;
+		harness.session.setActiveToolsByName(["codemode", "bash", "until_asked"]);
+		const both = `Promise.all(["a", "b"].map((name) => tools.bash({ command: "git push origin " + name })))`;
+		harness.setResponses([script(`await ${both};`)]);
+		const run = harness.session.prompt("Update the changelog entry.");
+		await eventually(() => expect(open).toHaveLength(1));
+		await harness.session.abort();
+		await run;
+		expect(open).toEqual([]);
+		expect(asked).toEqual(["git push origin a"]);
+
+		harness.setResponses([
+			script(`${both}; return await tools.until_asked({});`),
+			fauxAssistantMessage("Not pushed."),
+		]);
+		await harness.session.prompt("Update the changelog entry.");
+		expect(resultText(codemodeResult(harness))).toBe("asked");
+		await eventually(() => expect(open).toEqual([]));
+		expect(asked).toEqual(["git push origin a", "git push origin a"]);
+		expect(harness.session.harnessCore.snapshot().pendingAuthorizations).toEqual([]);
+		expect(calls).toEqual([]);
+
+		// The question of the next run is not stuck behind the closed ones.
+		harness.setResponses([script(PUSH), fauxAssistantMessage("Pushed.")]);
+		const next = harness.session.prompt("Update the changelog entry.");
+		await eventually(() => expect(open).toHaveLength(1));
+		open[0].answer(true);
+		await next;
+		expect(calls).toEqual(["bash:git push"]);
+	});
+
+	it("checks the calls of a nested tool, and tools that wait for each other do not block the questions", async () => {
+		const { harness, calls } = await setup({
+			extensionFactories: [
+				(relay) =>
+					relay.registerTool({
+						name: "release",
+						label: "Release",
+						description: "Push a branch",
+						parameters: recordingSchema,
+						executionMode: "sequential",
+						execute: async (_id, params, _signal, _onUpdate, ctx) => {
+							const { result, isError } = await ctx.executeTool("bash", {
+								command: `git push origin ${params.path}`,
+							});
+							return { ...result, isError };
+						},
+					}),
+			],
+		});
+		const { open, bound } = dialogs(harness);
+		await bound;
+		harness.session.setActiveToolsByName(["codemode", "bash", "release"]);
+		harness.setResponses([
+			script(`await Promise.all(["a", "b"].map((path) => tools.release({ path })));`),
+			fauxAssistantMessage("Released."),
+		]);
+
+		const run = harness.session.prompt("Update the changelog entry.");
+		for (const name of ["a", "b"]) {
+			await eventually(() => expect(open.map((dialog) => dialog.message)).toEqual([`git push origin ${name}`]));
+			open[0].answer(true);
+		}
+		await run;
+		expect(calls).toEqual(["bash:git push origin a", "bash:git push origin b"]);
+	});
+
+	it("checks nothing with the pillars off, as for direct calls", async () => {
+		const { harness, calls } = await setup({ settings: { harnessCore: { alignment: false, evidence: false } } });
+		harness.setResponses([
+			script(`${PUSH} await tools.edit({ path: "src/a.ts" });`),
+			fauxAssistantMessage("Done, the bug is fixed."),
+		]);
+
+		await harness.session.prompt("Why does the build fail?");
+
+		expect(calls).toEqual(["bash:git push", "edit:src/a.ts"]);
+		expect(getUserTexts(harness)).toHaveLength(1);
+		expect(report(harness)).toBeUndefined();
 	});
 });
